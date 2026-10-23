@@ -2,121 +2,9 @@
 #include "common/CommonUtils.h"
 #include "common/ConstantMemory.cuh"
 #include "extension/Hoist.h"
-
-namespace {
-// https://artificial-mind.net/blog/2020/10/31/constexpr-for
-template <int Start, int End, int Inc = 1, class Func>
-constexpr void constexpr_for(Func &&func) {
-  if constexpr (Start < End) {
-    func(std::integral_constant<decltype(Start), Start>());
-    constexpr_for<Start + Inc, End, Inc>(std::forward<Func>(func));
-  }
-}
-}  // namespace
+#include "HoistKernels.cuh"
 
 namespace cheddar {
-namespace kernel {
-
-// Fused kernel for KeyMult, MAC, and Aut in the baby step.
-template <typename word, int num_accum_padded>
-__global__ void BSFusedKernel(
-    word **dst_bx, word **dst_ax, const word **mod_up, const word **key_bx,
-    const word **key_ax, int num_accum, int num_rotations, const word *primes,
-    const make_signed_t<word> *inv_primes, int num_q_primes, word *key_extra,
-    const word *input_bx_pseudo_modup, word *galois_factors) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int log_degree = cm_log_degree();
-  int prime_index = (i >> log_degree);
-  int x_idx = i & ((1 << log_degree) - 1);
-  int mod_up_index = i;
-  const word prime = primes[prime_index];
-  const make_signed_t<word> montgomery = inv_primes[prime_index];
-  // do not need to synchronize here
-  word mod_up_a[num_accum_padded];
-  for (int i = 0; i < num_accum; i++) {
-    mod_up_a[i] = basic::StreamingLoad(mod_up[i] + mod_up_index);
-  }
-
-  word input_bx_pseudo_modup_value = 0;
-  if (prime_index < num_q_primes) {
-    input_bx_pseudo_modup_value =
-        basic::StreamingLoad(input_bx_pseudo_modup + i);
-  }
-  for (int k = 0; k < num_rotations; k++) {
-    word galois_factor = galois_factors[k];
-    auto dst_index = basic::BitReverse(x_idx, log_degree + 1) + 1;
-    dst_index = dst_index * galois_factor - 1;
-    dst_index = basic::BitReverse(dst_index, log_degree + 1);
-
-    word res_bx_value = 0;
-    word res_ax_value = 0;
-    for (int j = 0; j < num_accum; j++) {
-      int key_index = i;
-      if (prime_index >= num_q_primes) {
-        key_index += key_extra[k];
-      }
-      word mod_up_value = mod_up_a[j];
-      word key_ax_value =
-          basic::StreamingLoad(key_ax[j + k * num_accum] + key_index);
-      word key_bx_value =
-          basic::StreamingLoad(key_bx[j + k * num_accum] + key_index);
-      word mult =
-          basic::MultMontgomery(mod_up_value, key_bx_value, prime, montgomery);
-      res_bx_value = basic::Add(res_bx_value, mult, prime);
-
-      mult =
-          basic::MultMontgomery(mod_up_value, key_ax_value, prime, montgomery);
-      res_ax_value = basic::Add(res_ax_value, mult, prime);
-    }
-    if (prime_index < num_q_primes) {
-      res_bx_value =
-          basic::Add(res_bx_value, input_bx_pseudo_modup_value, prime);
-    }
-    dst_bx[k][dst_index + (prime_index << log_degree)] = res_bx_value;
-    dst_ax[k][dst_index + (prime_index << log_degree)] = res_ax_value;
-  }
-}
-
-// Fused kernel for plaintext multiplication and accumulation in the giant step.
-template <typename word, int num_bs_padded>
-__global__ void GSFusedKernel(word **dst_bx, word **dst_ax, const word **bx,
-                              const word **ax, const word **mx, int num_bs,
-                              int num_gs, const word *primes,
-                              const make_signed_t<word> *inv_primes) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int log_degree = cm_log_degree();
-  int prime_index = (i >> log_degree);
-  int bxax_index = i;
-  int cx_index = i;
-
-  const word prime = primes[prime_index];
-  const make_signed_t<word> montgomery = inv_primes[prime_index];
-
-  word bx_[num_bs_padded];
-  word ax_[num_bs_padded];
-  for (int i = 0; i < num_bs; i++) {
-    bx_[i] = basic::StreamingLoad(bx[i] + bxax_index);
-    ax_[i] = basic::StreamingLoad(ax[i] + bxax_index);
-  }
-
-  for (int k = 0; k < num_gs; k++) {
-    word res_bx = 0;
-    word res_ax = 0;
-    for (int j = 0; j < num_bs; j++) {
-      if (mx[j + k * num_bs] == nullptr) continue;
-      word mx_value = basic::StreamingLoad(mx[j + k * num_bs] + cx_index);
-      word bx_value = bx_[j];
-      word ax_value = ax_[j];
-      word mult = basic::MultMontgomery(bx_value, mx_value, prime, montgomery);
-      res_bx = basic::Add(res_bx, mult, prime);
-      mult = basic::MultMontgomery(ax_value, mx_value, prime, montgomery);
-      res_ax = basic::Add(res_ax, mult, prime);
-    }
-    dst_bx[k][i] = res_bx;
-    dst_ax[k][i] = res_ax;
-  }
-}
-}  // namespace kernel
 
 template <typename word>
 void HoistHandler<word>::ExtractBSIndices(const PlainHoistMap &hoist_map) {
@@ -205,235 +93,133 @@ std::pair<int, int> HoistHandler<word>::CheckStrideMinKS() const {
 }
 
 template <typename word>
+bool HoistHandler<word>::CanFuseBSGS(const Parameter<word> &param,
+                                     const NPInfo &input_np) const {
+  if (!kFuseBSGS || !kFuseBSKeyMult || !kFuseGSPAccum || !kOptimizeAutomorphism)
+    return false;
+  const int num_bs = bs_indices_.size();
+  const int num_gs = gs_indices_.size();
+  if ((num_bs == 1 && *bs_indices_.begin() == 0) ||
+      (num_gs == 1 && gs_indices_.front() == 0) ||
+      num_bs > kernel::kFusedMaxBS || num_gs > kernel::kFusedMaxGS)
+    return false;
+
+  const int prime_offset = param.GetMaxNumTer() - input_np.num_ter_;
+  const int beta = DivCeil(input_np.GetNumQ() + prime_offset, param.alpha_);
+  const int num_digits = beta - prime_offset / param.alpha_;
+  return num_digits > 0 && num_digits <= kernel::kFusedMaxKM;
+}
+
+template <typename word>
 void HoistHandler<word>::BSFusedKeyMult(
-    ConstContextPtr<word> context, std::map<int, Ct> &res,
-    std::vector<Dv> &a_modup, const Ct &a_orig, const EvkMap<word> &keys,
-    std::vector<int> &rotations, const Dv &input_bx_pseudo_modup) const {
-  NPInfo a_orig_np = a_orig.GetNP();
-  int level = context->param_.NPToLevel(a_orig_np);
-  int num_main = a_orig_np.num_main_;
-  int num_ter = a_orig_np.num_ter_;
-  int num_aux = keys.GetRotationKey(rotations[0]).GetNP().num_aux_;
-  int num_q = num_main + num_ter;
-  int prime_offset = context->param_.GetMaxNumTer() - num_ter;
+    ConstContextPtr<word> context, std::map<int, Ct> &results,
+    const std::vector<Dv> &modup, const Ct &input, const EvkMap<word> &keys,
+    const std::vector<int> &rotations, const Dv &pseudo_b) const {
+  AssertFalse(rotations.empty(), "Hoist: empty baby-step rotations");
+  const auto &param = context->param_;
+  const NPInfo input_np = input.GetNP();
+  const int num_aux = keys.GetRotationKey(rotations.front()).GetNP().num_aux_;
+  const NPInfo np(input_np.num_main_, input_np.num_ter_, num_aux);
+  const int prime_offset = param.GetMaxNumTer() - input_np.num_ter_;
+  const int beta = DivCeil(input_np.GetNumQ() + prime_offset, num_aux);
+  const int first_digit = prime_offset / num_aux;
+  const int num_digits = beta - first_digit;
+  AssertTrue(num_digits > 0 && num_digits <= kernel::kSplitMaxKM &&
+                 static_cast<int>(modup.size()) >= beta,
+             "Hoist: incompatible baby-step decomposition");
+  const auto *primes = param.GetPrimesPtr(np);
+  const auto *inv_primes = param.GetInvPrimesPtr(np);
 
-  for (auto &[_, accum] : res) {
-    AssertTrue(&accum != &a_orig,
-               "In-place operation is not supported for MultKeyNoModDown");
-  }
-
-  int padded_num_q = num_q + prime_offset;
-  int beta = DivCeil(padded_num_q, num_aux);
-
-  NPInfo np(num_main, num_ter, num_aux);
-
-  for (auto &[_, accum] : res) {
-    accum.RemoveRx();
-    accum.ModifyNP(np);
-    accum.SetScale(a_orig.GetScale());
-    accum.SetNumSlots(a_orig.GetNumSlots());
-  }
-
-  int num_accum = 0;
-  for (int i = 0; i < beta; i++) {
-    int prime_index_end = Min((i + 1) * num_aux, padded_num_q);
-    if (prime_index_end <= prime_offset) continue;
-    num_accum++;
-  }
-  int num_accum_offset = beta - num_accum;
-  int num_q_primes = a_orig.GetNP().GetNumQ();
-  int num_rotations = rotations.size();
-
-  // We can further optimize this part. We can call copy only once if we pack
-  // the pointers for all accumulators together.
-  // We can also consider passing the pointers as kernel arguments.
-
-  // ready ptrs to copy to device.
-  HostVector<const word *> modup_ptrs(num_accum, nullptr);
-  HostVector<const word *> key_a_ptrs(num_accum * num_rotations, nullptr);
-  HostVector<const word *> key_b_ptrs(num_accum * num_rotations, nullptr);
-  HostVector<word *> dst_b_ptrs(num_rotations, nullptr);
-  HostVector<word *> dst_a_ptrs(num_rotations, nullptr);
-  HostVector<word> key_extra(num_rotations, 0);
-  HostVector<word> galois_factors_h(num_rotations, 0);
-
-  for (int i = 0; i < num_rotations; i++) {
-    // keys
-    for (int j = 0; j < num_accum; j++) {
-      key_b_ptrs[i * num_accum + j] =
-          keys.GetRotationKey(rotations[i]).bx_[j + num_accum_offset].data() +
-          prime_offset * context->param_.degree_;
-      key_a_ptrs[i * num_accum + j] =
-          keys.GetRotationKey(rotations[i]).ax_[j + num_accum_offset].data() +
-          prime_offset * context->param_.degree_;
+  for (size_t start = 0; start < rotations.size();
+       start += kernel::kFusedMaxBS) {
+    const int count = Min<int>(kernel::kFusedMaxBS, rotations.size() - start);
+    kernel::BSPointers<word> ptrs;
+    for (int k = 0; k < num_digits; ++k) {
+      ptrs.modup[k] = modup[first_digit + k].data();
     }
-    const Evk &key = keys.GetRotationKey(rotations[i]);
-    DvConstView<word> key_view = key.AxConstView(0, prime_offset);
-    key_extra[i] = key_view.QSize() - num_q_primes * context->param_.degree_;
-
-    // dst
-    dst_b_ptrs[i] = res.at(rotations[i]).bx_.data();
-    dst_a_ptrs[i] = res.at(rotations[i]).ax_.data();
-
-    // galois factor
-    int permute_amount = rotations[i];
-    if (permute_amount == -1) {
-      AssertTrue(false, "Conjugate case should not be handled.");
+    for (int r = 0; r < count; ++r) {
+      const int rotation = rotations[start + r];
+      AssertTrue(rotation > 0 && rotation < param.degree_ / 2,
+                 "Hoist: invalid baby-step rotation");
+      const auto &key = keys.GetRotationKey(rotation);
+      AssertTrue(key.GetBeta() >= beta && key.GetNP().num_aux_ == num_aux &&
+                     key.GetNP().GetNumQ() >= input_np.GetNumQ() + prime_offset,
+                 "Hoist: incompatible rotation key");
+      for (int k = 0; k < num_digits; ++k) {
+        ptrs.key_b[r][k] =
+            key.bx_[first_digit + k].data() + prime_offset * param.degree_;
+        ptrs.key_a[r][k] =
+            key.ax_[first_digit + k].data() + prime_offset * param.degree_;
+      }
+      ptrs.key_extra[r] = key.AxConstView(0, prime_offset).QSize() -
+                          input_np.GetNumQ() * param.degree_;
+      // The split kernel scatters using the inverse automorphism.
+      ptrs.galois[r] = param.GetGaloisFactor(param.degree_ / 2 - rotation);
+      auto &ct = results.at(rotation);
+      AssertTrue(&ct != &input, "Hoist: baby-step result aliases input");
+      ct.RemoveRx();
+      ct.ModifyNP(np);
+      ct.SetScale(input.GetScale());
+      ct.SetNumSlots(input.GetNumSlots());
+      ptrs.dst_b[r] = ct.bx_.data();
+      ptrs.dst_a[r] = ct.ax_.data();
     }
-    AssertTrue(
-        permute_amount >= 0 && permute_amount < context->param_.degree_ / 2,
-        "Permute: Invalid permute amount");
-    galois_factors_h[i] = context->param_.GetGaloisFactor(
-        context->param_.degree_ / 2 - permute_amount);
+    kernel::LaunchBSFused(ptrs, num_digits, count, primes, inv_primes,
+                          input_np.GetNumQ(), pseudo_b.data(),
+                          np.GetNumTotal() * param.degree_);
   }
-  for (int i = 0; i < num_accum; i++) {
-    modup_ptrs[i] = a_modup[i + num_accum_offset].data();
-  }
-  int num_primes = np.GetNumTotal();
-
-  DeviceVector<const word *> modup_d_ptrs(num_accum);
-  DeviceVector<const word *> key_a_d_ptrs(num_accum * num_rotations);
-  DeviceVector<const word *> key_b_d_ptrs(num_accum * num_rotations);
-  DeviceVector<word *> dst_b_d_ptrs(num_rotations);
-  DeviceVector<word *> dst_a_d_ptrs(num_rotations);
-  DeviceVector<word> key_extra_d(num_rotations);
-  DeviceVector<word> galois_factors(num_rotations);
-  CopyHostToDevice(modup_d_ptrs, modup_ptrs);
-  CopyHostToDevice(key_a_d_ptrs, key_a_ptrs);
-  CopyHostToDevice(key_b_d_ptrs, key_b_ptrs);
-  CopyHostToDevice(dst_b_d_ptrs, dst_b_ptrs);
-  CopyHostToDevice(dst_a_d_ptrs, dst_a_ptrs);
-  CopyHostToDevice(key_extra_d, key_extra);
-  CopyHostToDevice(galois_factors, galois_factors_h);
-
-  const word *primes = context->param_.GetPrimesPtr(np);
-  const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
-  dim3 block_dim(kernel_block_dim_);
-  dim3 grid_dim(num_primes * context->param_.degree_ / kernel_block_dim_);
-
-  AssertTrue(num_accum <= (1 << max_log_beta_),
-             "num_accum should not be greater than " +
-                 std::to_string(1 << max_log_beta_));
-  constexpr_for<1, max_log_beta_ + 1>([&](auto i) {
-    constexpr int num_accum_padded = 1 << i;
-    if (num_accum > num_accum_padded) return;
-    if (num_accum <= (1 << (i - 1))) return;
-    kernel::BSFusedKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
-        dst_b_d_ptrs.data(), dst_a_d_ptrs.data(), modup_d_ptrs.data(),
-        key_b_d_ptrs.data(), key_a_d_ptrs.data(), num_accum, num_rotations,
-        primes, inv_primes, num_q_primes, key_extra_d.data(),
-        input_bx_pseudo_modup.data(), galois_factors.data());
-  });
 }
 
 template <typename word>
 void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
                                        std::map<int, Ct> &results,
-                                       const std::vector<int> &gs_indices,
-                                       const std::map<int, Ct> &bs) const {
-  constexpr int kernel_block_dim_ = 256;
-
-  // Check if all bs and pt have the same scale and number of primes
-  const Ct &first_ct = bs.begin()->second;
-  const Pt &first_pt = hoist_pt_map_.at(gs_indices.front()).begin()->second;
-  double scale = first_ct.GetScale() * first_pt.GetScale();
-  int num_slots = Max(first_ct.GetNumSlots(), first_pt.GetNumSlots());
-  int num_q_primes = first_ct.GetNP().GetNumQ();
-  int num_p_primes = first_ct.GetNP().num_aux_;
-  NPInfo np = first_ct.GetNP();
-  // bool bs_first = true;
-  for (auto giant_step : gs_indices) {
-    const std::map<int, Pt> &pt_map = hoist_pt_map_.at(giant_step);
-    for (const auto &[bs_idx, pt] : pt_map) {
-      const auto &ct = bs.at(bs_idx);
-      AssertTrue(num_q_primes == ct.GetNP().GetNumQ(),
-                 "Hoist: number of q primes mismatch");
-      AssertTrue(num_p_primes == ct.GetNP().num_aux_,
-                 "Hoist: number of p primes mismatch");
-      // we do not check for pt, but num primes must also match between pts
-      // but not necessarily between ct <-> pt
+                                       const std::vector<int> &giant_steps,
+                                       const std::map<int, Ct> &baby) const {
+  const auto &first_ct = baby.begin()->second;
+  const auto &first_pt = hoist_pt_map_.at(giant_steps.front()).begin()->second;
+  const NPInfo np = first_ct.GetNP();
+  const double scale = first_ct.GetScale() * first_pt.GetScale();
+  int num_slots = first_ct.GetNumSlots();
+  for (int g : giant_steps) {
+    for (const auto &[b, pt] : hoist_pt_map_.at(g)) {
+      const auto &ct = baby.at(b);
+      AssertTrue(ct.GetNP() == np, "Hoist: baby-step primes mismatch");
       context->AssertSameScale(scale, ct.GetScale() * pt.GetScale());
-      num_slots = Max(num_slots, pt.GetNumSlots(), ct.GetNumSlots());
+      num_slots = Max(num_slots, ct.GetNumSlots(), pt.GetNumSlots());
     }
   }
-  // Set up results
-  for (auto &res : results) {
-    res.second.RemoveRx();
-    res.second.ModifyNP(np);
-    res.second.SetScale(scale);
-    res.second.SetNumSlots(num_slots);
+  for (auto &[g, ct] : results) {
+    ct.RemoveRx();
+    ct.ModifyNP(np);
+    ct.SetScale(scale);
+    ct.SetNumSlots(num_slots);
   }
-
-  // We can further optimize this part. We can call copy only once if we pack
-  // the pointers for all accumulators together.
-  // We can also consider passing the pointers as kernel arguments.
-
-  // Ready ptrs to copy to device
-  int num_bs = bs_indices_.size();
-  int num_gs = gs_indices.size();
-  HostVector<const word *> bx_ptrs(num_bs);
-  HostVector<const word *> ax_ptrs(num_bs);
-  HostVector<const word *> mx_ptrs(num_gs * num_bs);
-  HostVector<word *> dst_b_ptrs(num_gs);
-  HostVector<word *> dst_a_ptrs(num_gs);
-  int num_primes = np.GetNumTotal();
-
-  // ptrs for (b,a) of each bs
-  int idx = 0;
-  for (auto bs_idx : bs_indices_) {
-    const auto &ct = bs.at(bs_idx);
-    bx_ptrs[idx] = ct.bx_.data();
-    ax_ptrs[idx] = ct.ax_.data();
-    idx++;
-  }
-
-  // ptrs for plaintexts of each (gs, bs)
-  idx = 0;
-  for (auto gs_idx : gs_indices) {
-    const auto &pt_map = hoist_pt_map_.at(gs_idx);
-    for (auto bs_idx : bs_indices_) {
-      if (pt_map.find(bs_idx) == pt_map.end()) {
-        mx_ptrs[idx] = nullptr;
-      } else {
-        mx_ptrs[idx] = pt_map.at(bs_idx).mx_.data();
+  const std::vector<int> baby_steps(bs_indices_.begin(), bs_indices_.end());
+  const auto *primes = context->param_.GetPrimesPtr(np);
+  const auto *inv_primes = context->param_.GetInvPrimesPtr(np);
+  for (size_t gs = 0; gs < giant_steps.size(); gs += kernel::kFusedMaxGS) {
+    const int num_gs = Min<int>(kernel::kFusedMaxGS, giant_steps.size() - gs);
+    for (size_t bs = 0; bs < baby_steps.size(); bs += kernel::kFusedMaxBS) {
+      const int num_bs = Min<int>(kernel::kFusedMaxBS, baby_steps.size() - bs);
+      kernel::GSPointers<word> ptrs;
+      for (int g = 0; g < num_gs; ++g) {
+        const int giant = giant_steps[gs + g];
+        const auto &pts = hoist_pt_map_.at(giant);
+        ptrs.dst_b[g] = results.at(giant).bx_.data();
+        ptrs.dst_a[g] = results.at(giant).ax_.data();
+        for (int b = 0; b < num_bs; ++b) {
+          const int baby_step = baby_steps[bs + b];
+          auto it = pts.find(baby_step);
+          if (it == pts.end()) continue;
+          ptrs.plaintext[g][b] = it->second.mx_.data();
+          ptrs.baby_b[b] = baby.at(baby_step).bx_.data();
+          ptrs.baby_a[b] = baby.at(baby_step).ax_.data();
+        }
       }
-      idx++;
+      kernel::LaunchGSFused(ptrs, num_bs, num_gs, bs != 0, primes, inv_primes,
+                            np.GetNumTotal() * context->param_.degree_);
     }
   }
-
-  idx = 0;
-  for (const auto gs_idx : gs_indices) {
-    auto &res = results.at(gs_idx);
-    dst_b_ptrs[idx] = res.bx_.data();
-    dst_a_ptrs[idx] = res.ax_.data();
-    idx++;
-  }
-
-  // Copy to device
-  DeviceVector<const word *> bx_d_ptrs(num_bs);
-  DeviceVector<const word *> ax_d_ptrs(num_bs);
-  DeviceVector<const word *> mx_d_ptrs(num_gs * num_bs);
-  DeviceVector<word *> dst_b_d_ptrs(num_gs);
-  DeviceVector<word *> dst_a_d_ptrs(num_gs);
-  CopyHostToDevice(bx_d_ptrs, bx_ptrs);
-  CopyHostToDevice(ax_d_ptrs, ax_ptrs);
-  CopyHostToDevice(mx_d_ptrs, mx_ptrs);
-  CopyHostToDevice(dst_b_d_ptrs, dst_b_ptrs);
-  CopyHostToDevice(dst_a_d_ptrs, dst_a_ptrs);
-
-  const word *primes = context->param_.GetPrimesPtr(np);
-  const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
-  dim3 block_dim(kernel_block_dim_);
-  dim3 grid_dim(num_primes * context->param_.degree_ / kernel_block_dim_);
-
-  constexpr_for<1, max_log_bs_ + 1>([&](auto i) {
-    constexpr int num_bs_padded = 1 << i;
-    if (num_bs > num_bs_padded) return;
-    if (num_bs <= (1 << (i - 1))) return;
-    kernel::GSFusedKernel<word, num_bs_padded><<<grid_dim, block_dim>>>(
-        dst_b_d_ptrs.data(), dst_a_d_ptrs.data(), bx_d_ptrs.data(),
-        ax_d_ptrs.data(), mx_d_ptrs.data(), num_bs, num_gs, primes, inv_primes);
-  });
 }
 
 template <typename word>
@@ -520,7 +306,6 @@ void HoistHandler<word>::EvaluateMinKSBabyStep(
     const EvkMap<word> &evk_map) const {
   auto [bs_stride, _] = CheckStrideMinKS();
   AssertTrue(bs.empty(), "Hoist: bs should be empty");
-  Ct tmp;
   for (const auto &bs_idx : bs_indices_) {
     bs.try_emplace(bs_idx, NPInfo(0, 0, 0));
     if (bs_idx == 0) {
@@ -570,6 +355,10 @@ template <typename word>
 void HoistHandler<word>::Evaluate(ConstContextPtr<word> context, Ct &res,
                                   const Ct &input, const EvkMap<word> &evk_map,
                                   bool min_ks) const {
+  if (!min_ks && CanFuseBSGS(context->param_, input.GetNP())) {
+    EvaluateFusedBSGS(context, res, input, evk_map);
+    return;
+  }
   std::map<int, Ct> bs;
   EvaluateBabyStep(context, bs, input, evk_map, min_ks);
   EvaluateGiantStep(context, res, bs, evk_map, min_ks);
@@ -653,7 +442,7 @@ void HoistHandler<word>::EvaluateBabyStep(ConstContextPtr<word> context,
   // We can fuse KeyMult, MAC, and Automorphism together for better performance,
   // it reduces the number of global memory reads/writes for the intermediate
   // results and ModUp(a).
-  bool can_fuse_bs = beta <= (1 << max_log_beta_);
+  bool can_fuse_bs = beta <= kernel::kSplitMaxKM;
   if (kFuseBSKeyMult && can_fuse_bs) {
     std::vector<int> rotations;
     for (const auto &bs_idx : bs_indices_) {
@@ -896,19 +685,18 @@ void HoistHandler<word>::EvaluateGiantStepOptimized(
 
   // 3-2. regular BSGS accumulation sequence
   std::map<int, Ct> accum;
-  bool gs_idx_0_exists = false;
+  const bool gs_idx_0_exists = hoist_pt_map_.count(0) != 0;
   Ct *final_accum;
   accum.try_emplace(0, ref_ct_np);
   final_accum = &accum[0];
 
-  if (hoist_pt_map_.begin() != hoist_pt_map_.end()) gs_idx_0_exists = true;
   for (const auto &[gs_idx, pt_map] : hoist_pt_map_) {
     accum.try_emplace(gs_idx, ref_ct_np);
   }
 
   // Plaintext multiplication for all baby-step results and accumulation.
   // We can fuse the plaintext multiplication and accumulation.
-  bool can_fuse_gs = bs_indices_.size() <= (1 << max_log_bs_);
+  bool can_fuse_gs = bs_indices_.size() <= max_fused_bs_;
   if (kFuseGSPAccum && can_fuse_gs) {
     GSFusedPAccum(context, accum, gs_indices_, bs);
   } else {
@@ -932,15 +720,10 @@ void HoistHandler<word>::EvaluateGiantStepOptimized(
 
     DvView<word> tmp_moddown_view = tmp_moddown.View(0);
     mod_switcher.ModDown(tmp_moddown_view, ct.AxConstView());
-    std::vector<DvView<word>> tmp_modup_view_vector;
-    for (int i = 0; i < beta; i++) {
-      tmp_modup_view_vector.push_back(tmp_modup[i].View(num_p_primes * degree));
-    }
-
     mod_switcher.ModUp(tmp_modup_view, tmp_moddown_view);
     const auto &key = evk_map.GetRotationKey(gs_idx);
 
-    if (first & !gs_idx_0_exists) {
+    if (first && !gs_idx_0_exists) {
       context->MultKeyNoModDown(*final_accum, tmp_modup, ct, key);
       context->Permute(*final_accum, *final_accum, gs_idx);
     } else {
@@ -951,27 +734,175 @@ void HoistHandler<word>::EvaluateGiantStepOptimized(
     first = false;
   }
 
-  std::vector<const Dv *> ct_bx;
   std::vector<std::vector<DvConstView<word>>> ct_bx_view;
   std::vector<int> rot_indices;
   for (const auto &[gs_idx, ct] : accum) {
     if (gs_idx == 0) continue;
-    ct_bx.push_back(&ct.bx_);
     ct_bx_view.push_back({ct.BxConstView()});
     rot_indices.push_back(gs_idx);
   }
-  Dv tmp_add(ref_ct_np.GetNumTotal() * degree);
-  DvView<word> tmp_add_view = tmp_add.View(ref_ct_np.num_aux_ * degree);
-  std::vector<DvView<word>> tmp_add_view_vector = {tmp_add_view};
   std::vector<DvView<word>> accum_view_vector = {(*final_accum).BxView()};
 
   // inplace
   ct_bx_view.push_back({(*final_accum).BxConstView()});
   context->elem_handler_.PermuteAccum(accum_view_vector, ref_ct_np, rot_indices,
                                       ct_bx_view);
-
   EvaluateFinalModDown(context, res, *final_accum, input_num_slots,
                        input_scale);
+}
+
+template <typename word>
+void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
+                                           Ct &res, const Ct &input,
+                                           const EvkMap<word> &evk_map) const {
+  const int num_bs = bs_indices_.size();
+  const int num_gs = gs_indices_.size();
+  const auto &param = context->param_;
+  const NPInfo input_np = input.GetNP();
+  const int num_q = input_np.GetNumQ();
+  const int num_p = param.alpha_;
+  const int degree = param.degree_;
+  const int prime_offset = param.GetMaxNumTer() - input_np.num_ter_;
+  const int beta = DivCeil(num_q + prime_offset, num_p);
+  // Terminal-prime changes can leave whole decomposition digits unused.
+  const int first_digit = prime_offset / num_p;
+  const int num_digits = beta - first_digit;
+  AssertTrue(num_bs <= kernel::kFusedMaxBS && num_gs <= kernel::kFusedMaxGS &&
+                 num_digits > 0 && num_digits <= kernel::kFusedMaxKM,
+             "Hoist: incompatible fused execution");
+  AssertTrue(input_np == param.LevelToNP(pt_level_),
+             "Hoist: input level mismatch");
+  AssertFalse(input.HasRx(), "Hoist: input should be relinearized");
+  const NPInfo np(input_np.num_main_, input_np.num_ter_, num_p);
+  const auto &mod_switcher = context->mod_switch_handlers_.at(pt_level_);
+  std::vector<Dv> modup;
+  std::vector<DvView<word>> modup_views;
+  for (int digit = 0; digit < beta; ++digit) {
+    modup.emplace_back((num_q + num_p) * degree);
+    modup_views.push_back(modup.back().View(num_p * degree));
+  }
+  mod_switcher.ModUp(modup_views, input.AxConstView());
+
+  const DvConstView<word> p_prod(context->p_prod_.data() + prime_offset, num_q);
+  Dv pseudo_b(num_q * degree);
+  auto pseudo_b_view = pseudo_b.View();
+  mod_switcher.PseudoModUp(pseudo_b_view, input.BxConstView(), p_prod);
+  pseudo_b.ZeroExtend(num_p * degree);
+  Dv zero_a;
+  if (bs_indices_.count(0)) {
+    zero_a.resize(num_q * degree);
+    auto zero_a_view = zero_a.View();
+    mod_switcher.PseudoModUp(zero_a_view, input.AxConstView(), p_prod);
+    zero_a.ZeroExtend(num_p * degree);
+  }
+
+  std::map<int, Ct> accum;
+  accum.try_emplace(0,
+                    np);  // Also reserve a final accumulator if GS=0 is absent.
+  int num_slots = input.GetNumSlots();
+  const double scale = input.GetScale() * pt_scale_;
+  for (const auto &[g, plaintexts] : hoist_pt_map_) {
+    accum.try_emplace(g, np);
+    for (const auto &[b, pt] : plaintexts) {
+      AssertTrue(pt.GetNP() == np, "Hoist: plaintext primes mismatch");
+      context->AssertSameScale(pt_scale_, pt.GetScale());
+      num_slots = Max(num_slots, pt.GetNumSlots());
+    }
+  }
+  for (auto &[g, ct] : accum) {
+    ct.SetScale(scale);
+    ct.SetNumSlots(num_slots);
+  }
+
+  const word *primes = param.GetPrimesPtr(np);
+  const auto *inv_primes = param.GetInvPrimesPtr(np);
+  kernel::BSGSPointers<word> ptrs;
+  for (int k = 0; k < num_digits; ++k) {
+    ptrs.modup[k] = modup[first_digit + k].data();
+  }
+  int b = 0;
+  for (int rotation : bs_indices_) {
+    AssertTrue(rotation >= 0 && rotation < degree / 2,
+               "Hoist: invalid baby-step rotation");
+    ptrs.galois[b] = param.GetGaloisFactor(rotation);
+    if (rotation != 0) {
+      const auto &key = evk_map.GetRotationKey(rotation);
+      AssertTrue(key.GetBeta() >= beta && key.GetNP().num_aux_ == num_p &&
+                     key.GetNP().GetNumQ() >= num_q + prime_offset,
+                 "Hoist: incompatible rotation key");
+      ptrs.key_extra[b] =
+          key.AxConstView(0, prime_offset).QSize() - num_q * degree;
+      for (int k = 0; k < num_digits; ++k) {
+        ptrs.key_b[b * kernel::kFusedMaxKM + k] =
+            key.bx_[first_digit + k].data() + prime_offset * degree;
+        ptrs.key_a[b * kernel::kFusedMaxKM + k] =
+            key.ax_[first_digit + k].data() + prime_offset * degree;
+      }
+    }
+    int g = 0;
+    for (const auto &[giant, pts] : hoist_pt_map_) {
+      auto it = pts.find(rotation);
+      if (it != pts.end()) {
+        ptrs.plaintext[g * kernel::kFusedMaxBS + b] = it->second.mx_.data();
+      }
+      ++g;
+    }
+    ++b;
+  }
+  for (int g = 0; g < num_gs; ++g) {
+    ptrs.dst_b[g] = accum.at(gs_indices_[g]).bx_.data();
+    ptrs.dst_a[g] = accum.at(gs_indices_[g]).ax_.data();
+  }
+  kernel::LaunchBSGSFused(ptrs, num_bs, num_gs, num_digits, primes, inv_primes,
+                          num_q, pseudo_b.data(), zero_a.data(),
+                          np.GetNumTotal() * degree);
+  const bool gs_idx_0_exists = hoist_pt_map_.count(0) != 0;
+  Ct *final_accum = &accum.at(0);
+  Ct tmp;
+  // giant-step rotation and accumulation
+  std::vector<Dv> tmp_modup;
+  std::vector<DvView<word>> tmp_modup_view;
+  for (int i = 0; i < beta; i++) {
+    tmp_modup.emplace_back((num_q + num_p) * degree);
+    tmp_modup_view.push_back(tmp_modup[i].View(num_p * degree));
+  }
+  Dv tmp_moddown(num_q * degree);
+
+  bool first = true;
+  for (const auto &[gs_idx, ct] : accum) {
+    if (gs_idx == 0) continue;
+
+    DvView<word> tmp_moddown_view = tmp_moddown.View(0);
+    mod_switcher.ModDown(tmp_moddown_view, ct.AxConstView());
+    mod_switcher.ModUp(tmp_modup_view, tmp_moddown_view);
+    const auto &key = evk_map.GetRotationKey(gs_idx);
+
+    if (first && !gs_idx_0_exists) {
+      context->MultKeyNoModDown(*final_accum, tmp_modup, ct, key);
+      context->Permute(*final_accum, *final_accum, gs_idx);
+    } else {
+      context->MultKeyNoModDown(tmp, tmp_modup, ct, key);
+      context->Permute(tmp, tmp, gs_idx);
+      context->Add(*final_accum, *final_accum, tmp);
+    }
+    first = false;
+  }
+
+  std::vector<std::vector<DvConstView<word>>> ct_bx_view;
+  std::vector<int> rot_indices;
+  for (const auto &[gs_idx, ct] : accum) {
+    if (gs_idx == 0) continue;
+    ct_bx_view.push_back({ct.BxConstView()});
+    rot_indices.push_back(gs_idx);
+  }
+  std::vector<DvView<word>> accum_view_vector = {(*final_accum).BxView()};
+
+  // inplace
+  ct_bx_view.push_back({(*final_accum).BxConstView()});
+  context->elem_handler_.PermuteAccum(accum_view_vector, np, rot_indices,
+                                      ct_bx_view);
+  EvaluateFinalModDown(context, res, *final_accum, input.GetNumSlots(),
+                       input.GetScale());
 }
 
 template <typename word>
@@ -984,18 +915,9 @@ void HoistHandler<word>::AddRequiredRotations(EvkRequest &req,
     return;
   }
 
-  // else
   for (const auto &bs_idx : bs_indices_) {
     if (bs_idx == 0) continue;
     req.AddRequest(bs_idx, pt_level_);
-  }
-
-  if (bs_indices_.size() == 1 && *bs_indices_.begin() == 0) {
-    for (const auto &gs_idx : gs_indices_) {
-      if (gs_idx == 0) continue;
-      req.AddRequest(gs_idx, pt_level_);
-    }
-    return;
   }
 
   for (const auto &gs_idx : gs_indices_) {
