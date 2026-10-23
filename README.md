@@ -69,7 +69,7 @@ Explanation of each option. The default value for each option is denoted in **bo
 | CMake Option       | Values                             | Description                                                 |
 | ------------------ | ---------------------------------- | ----------------------------------------------------------- |
 | `CMAKE_BUILD_TYPE` | **Release**, Debug, RelWithDebInfo | Select the compilation build type.                          |
-| `USE_GMP`          | ON / **OFF**                       | Use GMP for high-precision arithmetic instead of libtommath |
+| `USE_GMP`          | **ON** / OFF                       | Use GMP for high-precision arithmetic instead of libtommath |
 | `BUILD_UNITTEST`   | **ON** / OFF                       | Build unit tests                                            |
 | `ENABLE_EXTENSION` | **ON** / OFF                       | Enable extension sources                                    |
 
