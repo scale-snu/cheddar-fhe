@@ -1,5 +1,7 @@
 #include "Testbed.h"
 
+#include "core/CudaGraph.h"
+
 static constexpr int num_slots = 1 << 15;
 
 static constexpr int warm_up = 5;
@@ -26,6 +28,22 @@ TEST_P(Testbed32, Bootstrap) {
   __ProfileStart("Boot-Basic", warm_up, EncodeAndEncrypt(ct1, msg1, 0));
   boot_context->Boot(ct_res, ct1, interface_->GetEvkMap());
   __ProfileEnd("Boot-Basic");
+
+  // check correctness
+  DecryptAndDecode(res, ct_res);
+  CompareMessages(msg1, res);
+
+  gpu::Graph graph;
+  graph.Capture([&] {
+    Ciphertext<word> tmp;
+    boot_context->Boot(tmp, ct1, interface_->GetEvkMap());
+    // Keep captured allocations local by copying into the prepared output.
+    boot_context->Copy(ct_res, tmp);
+  });
+
+  __ProfileStart("Boot-Graph", warm_up, EncodeAndEncrypt(ct1, msg1, 0));
+  graph.Launch();
+  __ProfileEnd("Boot-Graph");
 
   // check correctness
   DecryptAndDecode(res, ct_res);

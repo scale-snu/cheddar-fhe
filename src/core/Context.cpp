@@ -3,6 +3,7 @@
 #include "common/Assert.h"
 #include "common/CommonUtils.h"
 #include "common/PrimeUtils.h"
+#include "core/Execution.h"
 
 namespace cheddar {
 
@@ -72,6 +73,9 @@ Context<word>::Context(const Parameter<word> &param)
       elem_handler_(param_),
       ntt_handler_(param_),
       encoder_(param_, ntt_handler_) {
+  // Prepare shared streams and synchronization events for parallel operations.
+  gpu::InitializeStreams();
+
   // 0. Set some static variables
   Container<word>::SetDegree(param_.degree_);
   MultiLevelCiphertext<word>::StaticInit(param_, encoder_);
@@ -135,10 +139,10 @@ void Context<word>::Copy(Ct &res, const Ct &a) const {
   res.SetNumSlots(a.GetNumSlots());
   res.SetScale(a.GetScale());
 
-  CopyDeviceToDevice(res.bx_, a.bx_);
-  CopyDeviceToDevice(res.ax_, a.ax_);
+  CopyDeviceToDevice(res.bx_, a.bx_, gpu::stream());
+  CopyDeviceToDevice(res.ax_, a.ax_, gpu::stream());
   if (a.HasRx()) {
-    CopyDeviceToDevice(res.rx_, a.rx_);
+    CopyDeviceToDevice(res.rx_, a.rx_, gpu::stream());
   }
 }
 
@@ -160,9 +164,9 @@ void Context<word>::Add(Ct &res, const Ct &a, const Ct &b) const {
     elem_handler_.Add(res_temp, np, a.ConstViewVector(0, true),
                       b.ConstViewVector(0, true));
     if (a.HasRx()) {
-      CopyDeviceToDevice(res.rx_, a.rx_);
+      CopyDeviceToDevice(res.rx_, a.rx_, gpu::stream());
     } else if (b.HasRx()) {
-      CopyDeviceToDevice(res.rx_, b.rx_);
+      CopyDeviceToDevice(res.rx_, b.rx_, gpu::stream());
     }
   }
 }
@@ -178,9 +182,9 @@ void Context<word>::Add(Ct &res, const Ct &a, const Pt &b) const {
 
   auto res_temp = std::vector<DvView<word>>{res.BxView()};
   elem_handler_.Add(res_temp, np, {a.BxConstView()}, {b.ConstView()});
-  CopyDeviceToDevice(res.ax_, a.ax_);
+  CopyDeviceToDevice(res.ax_, a.ax_, gpu::stream());
   if (a.HasRx()) {
-    CopyDeviceToDevice(res.rx_, a.rx_);
+    CopyDeviceToDevice(res.rx_, a.rx_, gpu::stream());
   }
 }
 
@@ -195,9 +199,9 @@ void Context<word>::Add(Ct &res, const Ct &a, const Const &b) const {
 
   auto res_temp = std::vector<DvView<word>>{res.BxView()};
   elem_handler_.AddConst(res_temp, np, {a.BxConstView()}, b.ConstView());
-  CopyDeviceToDevice(res.ax_, a.ax_);
+  CopyDeviceToDevice(res.ax_, a.ax_, gpu::stream());
   if (a.HasRx()) {
-    CopyDeviceToDevice(res.rx_, a.rx_);
+    CopyDeviceToDevice(res.rx_, a.rx_, gpu::stream());
   }
 }
 
@@ -219,7 +223,7 @@ void Context<word>::Sub(Ct &res, const Ct &a, const Ct &b) const {
     elem_handler_.Sub(res_temp, np, a.ConstViewVector(0, true),
                       b.ConstViewVector(0, true));
     if (a.HasRx()) {
-      CopyDeviceToDevice(res.rx_, a.rx_);
+      CopyDeviceToDevice(res.rx_, a.rx_, gpu::stream());
     } else if (b.HasRx()) {
       auto res_temp = std::vector<DvView<word>>{res.RxView()};
       elem_handler_.Neg(res_temp, np, {b.RxConstView()});
@@ -238,9 +242,9 @@ void Context<word>::Sub(Ct &res, const Ct &a, const Pt &b) const {
 
   auto res_temp = std::vector<DvView<word>>{res.BxView()};
   elem_handler_.Sub(res_temp, np, {a.BxConstView()}, {b.ConstView()});
-  CopyDeviceToDevice(res.ax_, a.ax_);
+  CopyDeviceToDevice(res.ax_, a.ax_, gpu::stream());
   if (a.HasRx()) {
-    CopyDeviceToDevice(res.rx_, a.rx_);
+    CopyDeviceToDevice(res.rx_, a.rx_, gpu::stream());
   }
 }
 
@@ -255,9 +259,9 @@ void Context<word>::Sub(Ct &res, const Ct &a, const Const &b) const {
 
   auto res_temp = std::vector<DvView<word>>{res.BxView()};
   elem_handler_.SubConst(res_temp, np, {a.BxConstView()}, b.ConstView());
-  CopyDeviceToDevice(res.ax_, a.ax_);
+  CopyDeviceToDevice(res.ax_, a.ax_, gpu::stream());
   if (a.HasRx()) {
-    CopyDeviceToDevice(res.rx_, a.rx_);
+    CopyDeviceToDevice(res.rx_, a.rx_, gpu::stream());
   }
 }
 
@@ -820,7 +824,7 @@ void Context<word>::HRotAdd(Ct &res, const Ct &a, const Ct &b,
   if (b.HasRx()) {
     res.ModifyNP(np);
     res.PrepareRx();
-    CopyDeviceToDevice(res.rx_, b.rx_);
+    CopyDeviceToDevice(res.rx_, b.rx_, gpu::stream());
   } else {
     res.RemoveRx();
     res.ModifyNP(np);
@@ -848,7 +852,7 @@ void Context<word>::HConjAdd(Ct &res, const Ct &a, const Ct &b,
   if (b.HasRx()) {
     res.ModifyNP(np);
     res.PrepareRx();
-    CopyDeviceToDevice(res.rx_, b.rx_);
+    CopyDeviceToDevice(res.rx_, b.rx_, gpu::stream());
   } else {
     res.RemoveRx();
     res.ModifyNP(np);

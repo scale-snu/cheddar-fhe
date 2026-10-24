@@ -99,7 +99,7 @@ ModSwitchHandler<word>::ModSwitchHandler(
         mod_up1_tmp, mod_up2_[i], src_primes, dst_primes, 0, 0);
     cudaMemcpyAsync(mod_up1_.data() + src_start, mod_up1_tmp.data(),
                     mod_up1_tmp.size() * sizeof(word), cudaMemcpyDeviceToDevice,
-                    cudaStreamLegacy);
+                    gpu::stream());
   }
 
   std::vector<word> q_primes(level_primes.begin(),
@@ -341,7 +341,7 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
     cudaMemcpyAsync(dst_i.data() + prime_index_start * degree,
                     src.data() + prime_index_start * degree,
                     src_len * degree * sizeof(word), cudaMemcpyDeviceToDevice,
-                    cudaStreamLegacy);
+                    gpu::stream());
   }
 
   np.num_aux_ = num_aux_;

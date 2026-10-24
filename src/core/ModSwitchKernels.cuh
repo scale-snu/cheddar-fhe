@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/Execution.h"
+
 #include "common/Basic.cuh"
 #include "common/ConstantMemory.cuh"
 
@@ -175,14 +177,14 @@ inline void LaunchModSwitchMatrixMult(
                sizeof(make_signed_t<word>);
   if constexpr (std::is_same_v<word, uint32_t>) {
     if (!skip_reduction) {
-      ModSwitchMatrixMult<word, true><<<grid, block, shared>>>(
+      ModSwitchMatrixMult<word, true><<<grid, block, shared, gpu::stream()>>>(
           dst, primes, inv_primes, src_len, dst_len, skip_start, skip_end, src, table);
       return;
     }
   }
   // The existing 64-bit path already uses 128-bit accumulators without
   // intermediate reductions; do not instantiate a second kernel for it.
-  ModSwitchMatrixMult<word, false><<<grid, block, shared>>>(
+  ModSwitchMatrixMult<word, false><<<grid, block, shared, gpu::stream()>>>(
       dst, primes, inv_primes, src_len, dst_len, skip_start, skip_end, src, table);
 }
 

@@ -1,3 +1,4 @@
+#include "core/Execution.h"
 #include "UserInterface.h"
 #include "common/Basic.cuh"
 #include "common/CommonUtils.h"
@@ -163,7 +164,7 @@ void UserInterface<word>::Encrypt(Ct &ctxt, const Pt &ptxt) const {
   int grid_dim = num_total_primes * degree / kernel_block_dim_;
 
   // bx = -ax * sx + mx + ex
-  kernel::Encrypt<word><<<grid_dim, kernel_block_dim_>>>(
+  kernel::Encrypt<word><<<grid_dim, kernel_block_dim_, 0, gpu::stream()>>>(
       dst, primes, inv_primes, num_q_primes, sx, mx, ex);
 }
 
@@ -440,7 +441,7 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
 
     int grid_dim = (num_q + np.num_aux_) * degree / kernel_block_dim_;
 
-    kernel::EncryptZero<word><<<grid_dim, kernel_block_dim_>>>(
+    kernel::EncryptZero<word><<<grid_dim, kernel_block_dim_, 0, gpu::stream()>>>(
         evk_ptr_list, primes, inv_primes, num_q, enc_s, ex);
 
     int chunk_size = np.num_aux_;
@@ -449,7 +450,7 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
     }
     grid_dim = chunk_size * degree / kernel_block_dim_;
 
-    kernel::AddEvkPart<word><<<grid_dim, kernel_block_dim_>>>(
+    kernel::AddEvkPart<word><<<grid_dim, kernel_block_dim_, 0, gpu::stream()>>>(
         evk.bx_.at(i).data() + i * np.num_aux_ * degree,
         primes + i * np.num_aux_, inv_primes + i * np.num_aux_,
         target_s_ptr + i * np.num_aux_ * degree,

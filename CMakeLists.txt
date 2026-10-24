@@ -52,6 +52,8 @@ set(CKKS_GPU_SOURCES
   src/core/Container.cpp
   src/core/Context.cpp
   src/core/DeviceVector.cpp
+  src/core/Execution.cpp
+  src/core/CudaGraph.cpp
   src/core/Encode.cpp
   src/core/EvkMap.cpp
   src/core/EvkRequest.cpp

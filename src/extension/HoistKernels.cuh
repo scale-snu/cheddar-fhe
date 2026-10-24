@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/Execution.h"
+
 #include "common/Basic.cuh"
 #include "common/ConstantMemory.cuh"
 
@@ -239,7 +241,7 @@ void LaunchBSFused(const BSPointers<word> &ptrs, int num_digits,
                    const make_signed_t<word> *inv_primes, int num_q,
                    const word *pseudo_b, int total_size) {
   const int grid = total_size / kHoistBlockSize;
-  BSFusedKernel<word><<<grid, kHoistBlockSize>>>(
+  BSFusedKernel<word><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
       ptrs, num_digits, num_rotations, primes, inv_primes, num_q, pseudo_b);
 }
 
@@ -252,10 +254,10 @@ void LaunchGSFused(const GSPointers<word> &ptrs, int num_bs, int num_gs,
   const int log_lanes = num_gs > 2 ? 4 : 5;
   const int grid = (total_size / kHoistBlockSize) << (5 - log_lanes);
   if (num_gs <= 4) {
-    GSFusedKernel<word, 2><<<grid, kHoistBlockSize>>>(
+    GSFusedKernel<word, 2><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
         ptrs, num_bs, num_gs, accumulate, primes, inv_primes, log_lanes);
   } else {
-    GSFusedKernel<word, 4><<<grid, kHoistBlockSize>>>(
+    GSFusedKernel<word, 4><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
         ptrs, num_bs, num_gs, accumulate, primes, inv_primes, log_lanes);
   }
 }
@@ -268,11 +270,11 @@ void LaunchBSGSFused(const BSGSPointers<word> &ptrs, int num_bs, int num_gs,
   const int log_lanes = num_gs > 2 ? 4 : 5;
   const int grid = (total_size / kHoistBlockSize) << (5 - log_lanes);
   if (num_gs <= 4) {
-    BSGSFusedKernel<word, 2><<<grid, kHoistBlockSize>>>(
+    BSGSFusedKernel<word, 2><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
         ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
         pseudo_b, zero_a, log_lanes);
   } else {
-    BSGSFusedKernel<word, 4><<<grid, kHoistBlockSize>>>(
+    BSGSFusedKernel<word, 4><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
         ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
         pseudo_b, zero_a, log_lanes);
   }

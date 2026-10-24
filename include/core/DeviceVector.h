@@ -2,8 +2,12 @@
 
 #include <thrust/host_vector.h>
 
+#include <cstddef>
 #include <iostream>
+#include <optional>
 #include <rmm/device_uvector.hpp>
+
+#include "core/Execution.h"
 
 namespace cheddar {
 
@@ -85,9 +89,9 @@ class DeviceVector : public rmm::device_uvector<word> {
 
  public:
   // A constructor without initilization.
-  explicit DeviceVector(int size = 0, cudaStream_t stream = cudaStreamLegacy);
+  explicit DeviceVector(int size = 0, cudaStream_t stream = gpu::stream());
 
-  // movable, but prevent unexplicit copying, instead use below copy functions
+  // Movable, but not copyable; use the explicit copy functions below.
   DeviceVector(DeviceVector &&) = default;
   DeviceVector &operator=(DeviceVector &&) = default;
 
@@ -130,7 +134,11 @@ void CopyHostToDevice(DeviceVector<word> &dst, const HostVector<word> &src);
 template <typename word>
 void CopyDeviceToHost(HostVector<word> &dst, const DeviceVector<word> &src);
 
+// By default, resize and copy on the destination stream. With an explicit
+// stream, the destination must already match the source size. Order prior
+// accesses from other streams before the copy.
 template <typename word>
-void CopyDeviceToDevice(DeviceVector<word> &dst, const DeviceVector<word> &src);
+void CopyDeviceToDevice(DeviceVector<word> &dst, const DeviceVector<word> &src,
+                        std::optional<cudaStream_t> stream = std::nullopt);
 
 }  // namespace cheddar

@@ -1,3 +1,4 @@
+#include "core/Execution.h"
 #include "common/Assert.h"
 #include "common/Basic.cuh"
 #include "common/CommonUtils.h"
@@ -635,11 +636,11 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
       InputPtrList<word, 1> src_const_ptr_list;
       src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
       src_const_ptr_list.extra_ = main_left;
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           src_ptr_list, src_const_ptr_list);
     } else {
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           src_ptr_list);
     }
@@ -656,7 +657,7 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, 0, 0, src_ptr_list);
   });
@@ -699,7 +700,7 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, src_ptr_list);
   });
@@ -726,7 +727,7 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
     kernel::INTTPhase2<word, j, kernel::MultConst<word>>
-        <<<grid_dim, block_dim, shared_mem_size>>>(
+        <<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
             dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
             src_ptr_list, src_const_ptr_list);
   });
@@ -769,7 +770,7 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, src_ptr_list);
   });
@@ -792,12 +793,12 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
     if (log_degree != j) return;
     if (normalize) {
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
               dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     } else {
       kernel::INTTPhase2<word, j, kernel::MultConst<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
               dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     }
@@ -848,14 +849,14 @@ void NTTHandler<word>::NTTForModUp(DvView<word> &dst, const NPInfo &np,
     if (log_degree != j) return;
     // montgomery_conversion is always false
     if constexpr (kFuseMontgomery) {
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
           skip_start, skip_end, src_ptr_list);
     } else {
       InputPtrList<word, 1> src_const_ptr_list;
       src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
       src_const_ptr_list.extra_ = main_left;
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
           skip_start, skip_end, src_ptr_list, src_const_ptr_list);
     }
@@ -872,7 +873,7 @@ void NTTHandler<word>::NTTForModUp(DvView<word> &dst, const NPInfo &np,
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, skip_start, skip_end, src_ptr_list);
   });
@@ -933,14 +934,14 @@ void NTTHandler<word>::NTTForModDown(
     if (log_degree != j) return;
     // montgomery_conversion is always false
     if constexpr (kFuseMontgomery) {
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           ntt_ptr_list);
     } else {
       InputPtrList<word, 1> src_const_ptr_list;
       src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
       src_const_ptr_list.extra_ = main_left;
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           ntt_ptr_list, src_const_ptr_list);
     }
@@ -955,7 +956,7 @@ void NTTHandler<word>::NTTForModDown(
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
     kernel::NTTPhase2ForModDown<word, j>
-        <<<grid_dim, block_dim, shared_mem_size>>>(
+        <<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
             dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
             src2_end, dst_ptr, src2_ptr, inv_p_prod.data(),
             src2_padding.data());
@@ -1040,7 +1041,7 @@ void NTTHandler<word>::INTTForModDown(
 
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
           num_q_primes, src_ptr_list);
     });
@@ -1058,7 +1059,7 @@ void NTTHandler<word>::INTTForModDown(
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
               dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     });
@@ -1094,7 +1095,7 @@ void NTTHandler<word>::INTTForModDown(
 
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
           dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, tw_y_extra,
           num_q_primes, src_ptr_list);
     });
@@ -1112,7 +1113,7 @@ void NTTHandler<word>::INTTForModDown(
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, gpu::stream()>>>(
               dst_ptr, primes, inv_primes, tw_ptr, tw_y_extra, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     });
