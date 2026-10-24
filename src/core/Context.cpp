@@ -734,10 +734,10 @@ void Context<word>::RelinearizeRescale(Ct &res, const Ct &a,
 
   auto res_bx_view = res.BxView();
   auto res_ax_view = res.AxView();
-  mod_switch_handlers_.at(level).ModDownAndRescale(res_bx_view,
-                                                   accum.BxConstView());
-  mod_switch_handlers_.at(level).ModDownAndRescale(res_ax_view,
-                                                   accum.AxConstView());
+  const auto &mod_switcher = mod_switch_handlers_.at(level);
+  gpu::parallel(
+      [&] { mod_switcher.ModDownAndRescale(res_bx_view, accum.BxConstView()); },
+      [&] { mod_switcher.ModDownAndRescale(res_ax_view, accum.AxConstView()); });
 }
 
 template <typename word>
