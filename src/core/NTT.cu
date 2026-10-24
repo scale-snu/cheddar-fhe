@@ -444,9 +444,7 @@ __global__ void NTTPhase2(make_signed_t<word> *dst, const word *primes,
 
   // Lazy normalization
   for (int i = 0; i < kPerThreadElems; i++) {
-    if (local[i] < 0) {
-      local[i] += prime;
-    }
+    basic::AddIfNegative<word>(local[i], prime);
   }
 
   signed_word *dst_ptr = dst_limb + (x_idx << kStageMerging);
@@ -554,9 +552,7 @@ __global__ void NTTPhase2ForModDown(
 
   // Lazy normalization
   for (int i = 0; i < kPerThreadElems; i++) {
-    if (local[i] < 0) {
-      local[i] += prime;
-    }
+    basic::AddIfNegative<word>(local[i], prime);
   }
 
   // SSA steps
@@ -585,17 +581,13 @@ __global__ void NTTPhase2ForModDown(
       if (src2_padding != nullptr) {
         res = basic::detail::__mult_montgomery_lazy<word>(res, src2_padding_val,
                                                           prime, inv_prime);
-        if (res < 0) {
-          res += prime;
-        }
+        basic::AddIfNegative<word>(res, prime);
       }
     }
     res -= temp_orig[i];
     res = basic::detail::__mult_montgomery_lazy<word>(res, inv_p_prod_val,
                                                       prime, inv_prime);
-    if (res < 0) {
-      res += prime;
-    }
+    basic::AddIfNegative<word>(res, prime);
     dst_pos[i] = res;
   }
 }

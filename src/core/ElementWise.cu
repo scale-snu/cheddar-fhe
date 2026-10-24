@@ -618,7 +618,7 @@ __global__ void ModUpToMax2(word *dst, const word *primes, const word q0,
   if (res > half_q_prod) res -= q_prod;
   auto reduced =
       static_cast<signed_word>(res % static_cast<signed_d_word>(prime));
-  if (reduced < 0) reduced += prime;
+  basic::AddIfNegative<word>(reduced, prime);
   dst[i] = reduced;
 }
 

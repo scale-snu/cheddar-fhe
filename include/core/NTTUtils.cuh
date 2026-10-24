@@ -23,11 +23,11 @@ __device__ __inline__ void ButterflyNTT(make_signed_t<word> &a,
                                         const make_signed_t<word> q_inv) {
   using signed_word = make_signed_t<word>;
 
-  if (a < 0) a += q;  // [0, q) range
+  basic::AddIfNegative<word>(a, q);  // [0, q) range
 
   signed_word mult = basic::detail::__mult_montgomery_lazy<word>(
       b, static_cast<signed_word>(w), q, q_inv);  // (-q, q)
-  if (mult < 0) mult += q;                        // [0, q) range
+  basic::AddIfNegative<word>(mult, q);             // [0, q) range
 
   b = a - mult;        // (-q, q)
   a = (a - q) + mult;  // [-q, q)
@@ -50,8 +50,8 @@ __device__ __inline__ void ButterflyINTT(make_signed_t<word> &a,
                                          const make_signed_t<word> q_inv) {
   using signed_word = make_signed_t<word>;
 
-  if (a < 0) a += q;         // [0, q)
-  if (b < 0) b += q;         // [0, q)
+  basic::AddIfNegative<word>(a, q);  // [0, q)
+  basic::AddIfNegative<word>(b, q);  // [0, q)
   signed_word diff = a - b;  // (-q, q)
   a = (a - q) + b;           // [-q, q)
   b = basic::detail::__mult_montgomery_lazy<word>(
@@ -375,7 +375,7 @@ __device__ __inline__ void MultConst(make_signed_t<word> &result,
                                      const make_signed_t<word> montgomery) {
   auto temp = basic::detail::__mult_montgomery_lazy<word>(
       a, static_cast<make_signed_t<word>>(b), prime, montgomery);
-  if (temp < 0) temp += prime;
+  basic::AddIfNegative<word>(temp, prime);
   result = temp;
 }
 
@@ -385,7 +385,7 @@ __device__ __inline__ void MultConstNormalize(
     const word prime, const make_signed_t<word> montgomery) {
   auto temp = basic::detail::__mult_montgomery_lazy<word>(
       a, static_cast<make_signed_t<word>>(b), prime, montgomery);
-  if (temp < 0) temp += prime;
+  basic::AddIfNegative<word>(temp, prime);
   if (temp > (prime >> 1)) temp -= prime;
   result = temp;
 }
