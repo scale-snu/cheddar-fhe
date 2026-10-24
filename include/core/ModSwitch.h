@@ -47,10 +47,12 @@ class ModSwitchHandler {
   // ModUp constants
   Dv mod_up1_;
   std::vector<DeviceVector<make_signed_t<word>>> mod_up2_;
+  std::vector<bool> mod_up_skip_reduction_;
 
   // ModDown constants
   Dv mod_down1_;
   DeviceVector<make_signed_t<word>> mod_down2_;
+  bool mod_down_skip_reduction_ = false;
   Dv inv_prime_prod_;
 
   // Rescale constants
@@ -61,12 +63,14 @@ class ModSwitchHandler {
 
   Dv rescale1_;
   DeviceVector<make_signed_t<word>> rescale2_;
+  bool rescale_skip_reduction_ = false;
   Dv rescale_inv_prime_prod_;
   Dv rescale_padding_;
 
   // ModDownAndRescale constants
   Dv mod_down_rescale1_;
   DeviceVector<make_signed_t<word>> mod_down_rescale2_;
+  bool mod_down_rescale_skip_reduction_ = false;
   Dv mod_down_rescale_inv_prime_prod_;
   Dv mod_down_rescale_padding_;
 
@@ -76,7 +80,7 @@ class ModSwitchHandler {
   static constexpr int block_dim_ = 256;
   static inline bool cm_populated_ = false;
 
-  void PopulateModSwitchConstants(Dv &const1,
+  bool PopulateModSwitchConstants(Dv &const1,
                                   DeviceVector<make_signed_t<word>> &const2,
                                   const std::vector<word> &src_primes,
                                   const std::vector<word> &dst_primes,
