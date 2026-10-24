@@ -39,10 +39,12 @@ std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
   switch (num_diag) {
     case 7:
     case 8:
-    case 15:
-      // consider using bs = 5;
-    case 16:
       bs = 4;
+      break;
+    case 15:
+    case 16:
+      // Stay within the fused BS tile while halving giant-step key switches.
+      bs = 8;
       break;
     case 31:
     case 32:
