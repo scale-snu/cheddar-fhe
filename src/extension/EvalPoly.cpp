@@ -8,15 +8,9 @@ namespace {
 using namespace cheddar;
 
 template <typename T>
-void RemoveZero(std::vector<T> &coefficients) {
-  while (!coefficients.empty() &&
-         Abs(coefficients.back()) < kZeroCoeffThreshold) {
+void TrimTrailingZeros(std::vector<T> &coefficients) {
+  while (!coefficients.empty() && coefficients.back() == 0) {
     coefficients.pop_back();
-  }
-  for (auto &c : coefficients) {
-    if (Abs(c) < kZeroCoeffThreshold) {
-      c = 0;
-    }
   }
 }
 
@@ -418,7 +412,7 @@ EvalPolyNode<word>::EvalPolyNode(const std::vector<double> &coefficients,
       level_consumed_for_leaf_evaluation <= level_margin) {
     // Place holder for leaf constants;
     for (int i = 0; i <= degree; i++) {
-      if (Abs(coefficients[i]) > kZeroCoeffThreshold) {
+      if (coefficients[i] != 0) {
         leaf_constants_.try_emplace(i);
       }
     }
@@ -439,8 +433,8 @@ EvalPolyNode<word>::EvalPolyNode(const std::vector<double> &coefficients,
       high_coefficients[i] *= 2;
     }
   }
-  RemoveZero(low_coefficients);
-  RemoveZero(high_coefficients);
+  TrimTrailingZeros(low_coefficients);
+  TrimTrailingZeros(high_coefficients);
   AssertFalse(high_coefficients.empty(),
               "Something went wrong during EvalPolyNode creation");
 
@@ -698,7 +692,7 @@ EvalPoly<word>::EvalPoly(const std::vector<double> &coefficients,
 
 template <typename word>
 EvalPolyType EvalPoly<word>::DetermineType() {
-  RemoveZero(coefficients_);
+  TrimTrailingZeros(coefficients_);
   AssertTrue(GetPolyDegree() >= 2,
              "Use EvalPoly for at least >= 2 degree poly.");
   int degree = GetPolyDegree();
@@ -750,7 +744,7 @@ void EvalPoly<word>::ConvertToChebyshevBasis() {
     SubPolynomial(old_coefficients, old_coefficients, temp);
   }
   coefficients_ = std::move(new_coefficients);
-  RemoveZero(coefficients_);
+  TrimTrailingZeros(coefficients_);
   type_ = DetermineType();
   chebyshev_ = true;
 }
@@ -766,7 +760,7 @@ void EvalPoly<word>::ConvertToNormalBasis() {
     AddPolynomial(new_coefficients, new_coefficients, temp);
   }
   coefficients_ = std::move(new_coefficients);
-  RemoveZero(coefficients_);
+  TrimTrailingZeros(coefficients_);
   type_ = DetermineType();
   chebyshev_ = false;
 }

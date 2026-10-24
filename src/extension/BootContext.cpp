@@ -30,6 +30,8 @@ ConstContextPtr<word> BootContext<word>::GetContext() const {
 template <typename word>
 std::shared_ptr<BootContext<word>> BootContext<word>::Create(
     const Parameter<word> &param, const BootParameter &boot_param) {
+  boot_param.ValidateForContext(param.log_degree_,
+                                param.default_encryption_level_);
   return std::shared_ptr<BootContext<word>>(
       new BootContext<word>(param, boot_param));
 }
@@ -64,7 +66,7 @@ BootContext<word>::BootContext(const Parameter<word> &param,
   log_scaleup_ =
       (log_q0_prod - log_level_zero_scale) - boot_param.log_message_ratio_;
   AssertTrue(log_scaleup_ >= 0, "Invalid level zero scaleup");
-  level_zero_scale *= (1 << log_scaleup_);
+  level_zero_scale = std::ldexp(level_zero_scale, log_scaleup_);
 
   AssertTrue(log_q0_prod <= 62, "Invalid q0_prod");
   AssertTrue(log_level_zero_scale <= 62, "Invalid level_zero_scale");
@@ -83,12 +85,13 @@ BootContext<word>::BootContext(const Parameter<word> &param,
 
   // See the development notes for details
   cts_const_ =
-      (UINT64_C(1) << (log_eval_mod_start_scale - this->param_.log_degree_)) /
+      std::ldexp(1.0, log_eval_mod_start_scale - this->param_.log_degree_) /
       (q0_prod * actual_K);
   stc_const_ = (q0_prod * param.GetScale(boot_param.GetEndLevel())) /
                (eval_mod_end_scale * level_zero_scale);
 
-  this->encoder_.EncodeConstant(scaleup_const_, -1, 1.0, (1 << log_scaleup_));
+  this->encoder_.EncodeConstant(scaleup_const_, -1, 1.0,
+                                std::ldexp(1.0, log_scaleup_));
 
   // Populating mod_max_intt_const_;
 

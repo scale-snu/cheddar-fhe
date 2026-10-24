@@ -73,6 +73,8 @@ Explanation of each option. The default value for each option is denoted in **bo
 | `BUILD_UNITTEST`   | **ON** / OFF                       | Build unit tests                                            |
 | `ENABLE_EXTENSION` | **ON** / OFF                       | Enable extension sources                                    |
 
+The testbed loads bootstrapping parameters, including EvalMod coefficients,
+from JSON.
 
 
 ## Contact
@@ -87,13 +89,13 @@ For other inquiries, you can take a look at our [ASPLOS 2026 paper](https://doi.
 See the [License](./LICENSE).
 Cheddar (all the files in this repository) is licensed under the MIT License.
 
-Cheddar dynamically links the following third-party libraries:
+Cheddar uses the following third-party libraries:
 * NVIDIA CUDA Runtime library (cudart), which is provided under the NVIDIA CUDA Toolkit End User License Agreement:
 https://docs.nvidia.com/cuda/eula/index.html
 * RMM (licensed under the Apache 2.0 License): https://github.com/rapidsai/rmm
 * libtommath (public domain software): https://github.com/libtom/libtommath
 * GoogleTest (licensed under the BSD 3-Clause License): https://github.com/google/googletest
-* JsonCpp (licensed under the MIT License / public domain software): https://github.com/open-source-parsers/jsoncpp
+* nlohmann JSON (header-only, licensed under the MIT License): https://github.com/nlohmann/json
 * GMP (licensed under the LGPL v3): https://gmplib.org/
 
 When using Cheddar (or even Cheddar parameters in the [parameters folder](./parameters)), please cite the following paper:

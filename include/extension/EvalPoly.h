@@ -18,8 +18,6 @@ enum class EvalPolyType {
   kNormal  // Neither odd nor even
 };
 
-constexpr double kZeroCoeffThreshold = 1e-9;
-
 /**
  * @brief A class for the evaluation of a * x * y + b * z where
  * a is a small integer, b is a real number, x, y, z are ciphertexts.
