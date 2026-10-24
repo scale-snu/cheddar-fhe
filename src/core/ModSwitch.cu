@@ -312,65 +312,45 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
   AssertTrue(src.AuxSize() == 0, "ModUp src aux size mismatch");
   AssertTrue(static_cast<int>(dst.size()) == beta_, "ModUp dst size mismatch");
 
-  // Do NTT
+  // One independent INTT -> BConv -> NTT chain per digit. Original NTT
+  // residues are copied directly; only converted residues need a forward NTT.
   DeviceVector<word> src_intt(num_q_primes * degree);
-  DvView<word> src_intt_view = src_intt.View(0, 0);
-  ntt_handler_.INTTAndMultConst(src_intt_view, np, src,
-                                mod_up1_.ConstView(0, 0), true);
+  const int padded_num_q_primes = num_q_primes + prime_offset;
+  NPInfo output_np = np;
+  output_np.num_aux_ = num_aux_;
+  const word *primes = param_.GetPrimesPtr(output_np);
+  const signed_word *inv_primes = param_.GetInvPrimesPtr(output_np);
 
-  int padded_num_q_primes = num_q_primes + prime_offset;
-  // Do some checks and copy some values from src to dst
-  for (int i = 0; i < beta_; i++) {
-    // absolute index
+  gpu::parallel_for(beta_, [&](int i) {
     int prime_index_start = i * num_aux_;
     int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
-    if (prime_index_end <= prime_offset) continue;
-
-    // relative index
+    if (prime_index_end <= prime_offset) return;
     prime_index_start = Max(prime_index_start - prime_offset, 0);
-    prime_index_end = prime_index_end - prime_offset;
-    int src_len = prime_index_end - prime_index_start;
+    prime_index_end -= prime_offset;
+    const int src_len = prime_index_end - prime_index_start;
+    const int dst_len = num_q_primes - src_len + num_aux_;
     DvView<word> &dst_i = dst.at(i);
-
     AssertTrue(dst_i.AuxSize() == num_aux_ * degree,
                "ModUp dst aux size mismatch");
     AssertTrue(dst_i.QSize() == num_q_primes * degree,
                "ModUp dst q size mismatch");
 
-    // Copy values from src to dst (asynchronously)
+    auto view = src_intt.View();
+    ntt_handler_.INTTAndMultConst(view, np, src, mod_up1_.ConstView(), true,
+                                 prime_index_start, prime_index_end);
     cudaMemcpyAsync(dst_i.data() + prime_index_start * degree,
                     src.data() + prime_index_start * degree,
                     src_len * degree * sizeof(word), cudaMemcpyDeviceToDevice,
                     gpu::stream());
-  }
-
-  np.num_aux_ = num_aux_;
-  const word *primes = param_.GetPrimesPtr(np);
-  const signed_word *inv_primes = param_.GetInvPrimesPtr(np);
-
-  for (int i = 0; i < beta_; i++) {
-    // absolute index
-    int prime_index_start = i * num_aux_;
-    int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
-    if (prime_index_end <= prime_offset) continue;
-
-    // relative index
-    prime_index_start = Max(prime_index_start - prime_offset, 0);
-    prime_index_end = prime_index_end - prime_offset;
-    int src_len = prime_index_end - prime_index_start;
-    int dst_len = num_q_primes - src_len + num_aux_;
-    DvView<word> &dst_i = dst.at(i);
-
-    const signed_word *src_ptr = reinterpret_cast<const signed_word *>(
+    const auto *src_ptr = reinterpret_cast<const signed_word *>(
         src_intt.data() + prime_index_start * degree);
-
     kernel::LaunchModSwitchMatrixMult<word>(
         dst_i.data(), primes, inv_primes, degree, src_len, dst_len,
         prime_index_start, prime_index_end, src_ptr, mod_up2_.at(i).data(),
         mod_up_skip_reduction_.at(i));
-    ntt_handler_.NTTForModUp(dst_i, np, prime_index_start, prime_index_end,
-                             dst_i);
-  }
+    ntt_handler_.NTTForModUp(dst_i, output_np, prime_index_start,
+                             prime_index_end, dst_i);
+  });
 }
 
 template <typename word>

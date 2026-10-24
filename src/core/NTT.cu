@@ -737,7 +737,9 @@ template <typename word>
 void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
                                         const DvConstView<word> &src,
                                         const DvConstView<word> &src_const,
-                                        bool normalize /*= false*/) const {
+                                        bool normalize /*= false*/,
+                                        int prime_start /*= 0*/,
+                                        int prime_end /*= -1*/) const {
   using signed_word = make_signed_t<word>;
   int log_degree = param_.log_degree_;
   int num_q_primes = np.GetNumQ();
@@ -746,20 +748,30 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
   AssertTrue(dst.TotalSize() == num_total_primes * param_.degree_,
              "INTTForModUp: Invalid dst size");
 
-  const word *primes = param_.GetPrimesPtr(np);
-  const signed_word *inv_primes = param_.GetInvPrimesPtr(np);
+  const int original_num_q = num_q_primes;
+  if (prime_end < 0) prime_end = num_total_primes;
+  AssertTrue(prime_start >= 0 && prime_end > prime_start &&
+                 prime_end <= num_total_primes &&
+                 (prime_start == 0 || np.num_aux_ == 0),
+             "INTTAndMultConst: invalid limb range");
+  num_total_primes = prime_end - prime_start;
+  num_q_primes -= prime_start;
+  const int limb_offset = prime_start * param_.degree_;
+
+  const word *primes = param_.GetPrimesPtr(np) + prime_start;
+  const signed_word *inv_primes = param_.GetInvPrimesPtr(np) + prime_start;
   int ter_left = param_.GetMaxNumTer() - np.num_ter_;
   int main_left = param_.GetMaxNumMain() - np.num_main_;
   // unsafe conversion
-  auto dst_ptr = reinterpret_cast<signed_word *>(dst.data());
-  auto src_ptr = reinterpret_cast<const signed_word *>(src.data());
+  auto dst_ptr = reinterpret_cast<signed_word *>(dst.data() + limb_offset);
+  auto src_ptr = reinterpret_cast<const signed_word *>(src.data() + limb_offset);
   InputPtrList<signed_word, 1> src_ptr_list;
   src_ptr_list.ptrs_[0] = src_ptr;
   src_ptr_list.extra_ = src.QSize() - q_size;
 
-  const word *tw_ptr = inv_twiddle_factors_.data() + ter_left * param_.degree_;
+  const word *tw_ptr = inv_twiddle_factors_.data() + (ter_left + prime_start) * param_.degree_;
   const word *tw_msb_ptr =
-      inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+      inv_twiddle_factors_msb_.data() + (ter_left + prime_start) * GetMsbSize();
 
   // Phase 1
   int block_dim = GetBlockDim(NTTType::INTT, Phase::Phase1);
@@ -780,7 +792,8 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
 
   // Preparing src_const
   InputPtrList<word, 1> src_const_ptr_list(src_const);
-  src_const_ptr_list.extra_ = src_const.QSize() - num_q_primes;
+  src_const_ptr_list.ptrs_[0] += prime_start;
+  src_const_ptr_list.extra_ = src_const.QSize() - original_num_q;
 
   // Phase 2
   block_dim = GetBlockDim(NTTType::INTT, Phase::Phase2);
