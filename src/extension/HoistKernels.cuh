@@ -29,6 +29,7 @@ struct BSPointers {
 
 template <typename word>
 struct GSPointers {
+  int log_stride = 0;
   const word *baby_b[kFusedMaxBS]{};
   const word *baby_a[kFusedMaxBS]{};
   const word *plaintext[kFusedMaxGS][kFusedMaxBS]{};
@@ -38,6 +39,7 @@ struct GSPointers {
 
 template <typename word>
 struct BSGSPointers {
+  int log_stride = 0;
   const word *modup[kFusedMaxKM]{};
   const word *key_b[kFusedMaxBS * kFusedMaxKM]{};
   const word *key_a[kFusedMaxBS * kFusedMaxKM]{};
@@ -116,6 +118,13 @@ __global__ void BSFusedKernel(
   }
 }
 
+template <typename word>
+__device__ word LoadHoistPlaintext(const word *src, int index, int log_stride) {
+  // Packed values are reused by neighboring coefficients; preserve them in L1.
+  if (log_stride != 0) return src[index >> log_stride];
+  return basic::StreamingLoad(src + index);
+}
+
 template <typename word, int GSPerLane>
 __global__ void GSFusedKernel(
     const GSPointers<word> ptrs, int num_bs, int num_gs, bool accumulate,
@@ -142,7 +151,7 @@ __global__ void GSFusedKernel(
       if (giant >= num_gs) continue;
       const word *pt = ptrs.plaintext[giant][b];
       if (pt == nullptr) continue;
-      const word m = basic::StreamingLoad(pt + i);
+      const word m = LoadHoistPlaintext(pt, i, ptrs.log_stride);
       sums_b[g] = basic::Add(sums_b[g],
           basic::MultMontgomery(baby_b, m, prime, montgomery), prime);
       sums_a[g] = basic::Add(sums_a[g],
@@ -219,7 +228,7 @@ __global__ void BSGSFusedKernel(
       if (giant >= num_gs) continue;
       const word *pt = ptrs.plaintext[giant * kFusedMaxBS + b];
       if (pt == nullptr) continue;
-      const word m = basic::StreamingLoad(pt + i);
+      const word m = LoadHoistPlaintext(pt, i, ptrs.log_stride);
       sums_b[g] = basic::Add(sums_b[g],
           basic::MultMontgomery(result_b, m, prime, montgomery), prime);
       sums_a[g] = basic::Add(sums_a[g],
@@ -278,6 +287,32 @@ void LaunchBSGSFused(const BSGSPointers<word> &ptrs, int num_bs, int num_gs,
         ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
         pseudo_b, zero_a, log_lanes);
   }
+}
+
+// A change at index i is compatible with 2^s-sized constant runs exactly when
+// i is divisible by 2^s. A run may span one entire RNS limb.
+template <typename word>
+__global__ void FindPlaintextCompressionLog(const word *src, int size,
+                                           int log_degree,
+                                           uint32_t *common_log) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int valid_log = log_degree;
+  if (i < size && (i & ((1 << log_degree) - 1)) != 0 && src[i] != src[i - 1]) {
+    valid_log = __ffs(i) - 1;
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const int other = __shfl_down_sync(0xffffffffu, valid_log, offset);
+    valid_log = valid_log < other ? valid_log : other;
+  }
+  if ((threadIdx.x & 31) == 0 && valid_log < log_degree) {
+    atomicMin(common_log, static_cast<uint32_t>(valid_log));
+  }
+}
+
+template <typename word>
+__global__ void PackPlaintext(word *dst, const word *src, int size, int log) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < size) dst[i] = src[i << log];
 }
 
 }  // namespace kernel

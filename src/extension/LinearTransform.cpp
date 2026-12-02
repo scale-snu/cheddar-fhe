@@ -79,7 +79,8 @@ LinearTransform<word>::LinearTransform(ConstContextPtr<word> context,
                                        const StripedMatrix &matrix,
                                        int pt_level, double pt_scale, int bs,
                                        int gs /*= 1*/, int pre_rotation /*= 0*/,
-                                       int additional_pt_rot /*= 0*/)
+                                       int additional_pt_rot /*= 0*/,
+                                       bool compress_plaintexts /*= false*/)
     : pt_level_{pt_level},
       pt_scale_{pt_scale},
       bs_{bs},
@@ -87,7 +88,12 @@ LinearTransform<word>::LinearTransform(ConstContextPtr<word> context,
       pre_rotation_{pre_rotation},
       additional_pt_rot_{additional_pt_rot},
       stride_{DetermineStride(matrix)},
-      hoist_{context, ConstructPlainHoistMap(matrix), pt_level, pt_scale} {}
+      hoist_{context,
+             ConstructPlainHoistMap(matrix),
+             pt_level,
+             pt_scale,
+             /*suppress_bs_swap=*/false,
+             compress_plaintexts} {}
 
 template <typename word>
 bool LinearTransform<word>::IsUsingBSGS() const {

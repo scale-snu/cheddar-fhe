@@ -1,9 +1,9 @@
-#include "core/Execution.h"
+#include "HoistKernels.cuh"
 #include "common/Basic.cuh"
 #include "common/CommonUtils.h"
 #include "common/ConstantMemory.cuh"
+#include "core/Execution.h"
 #include "extension/Hoist.h"
-#include "HoistKernels.cuh"
 
 namespace cheddar {
 
@@ -20,14 +20,15 @@ template <typename word>
 void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
                                            const PlainHoistMap &hoist_map) {
   for (const auto &[gs_idx, bs_map] : hoist_map) {
-    hoist_pt_map_.try_emplace(gs_idx, std::map<int, Pt>{});
+    hoist_pt_map_.try_emplace(gs_idx, std::map<int, HoistPt>{});
     gs_indices_.push_back(gs_idx);
     for (const auto &[bs_idx, message] : bs_map) {
-      hoist_pt_map_.at(gs_idx).try_emplace(bs_idx, NPInfo(0, 0, 0));
-      int num_p_primes = context->param_.alpha_;
-
-      context->encoder_.Encode(hoist_pt_map_.at(gs_idx).at(bs_idx), pt_level_,
-                               pt_scale_, message, num_p_primes);
+      Pt encoded;
+      context->encoder_.Encode(encoded, pt_level_, pt_scale_, message,
+                               context->param_.alpha_);
+      hoist_pt_map_.at(gs_idx).try_emplace(
+          bs_idx,
+          HoistPt{std::move(encoded.mx_), encoded.GetNumSlots()});
     }
   }
   std::sort(gs_indices_.begin(), gs_indices_.end());
@@ -36,8 +37,11 @@ void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
 template <typename word>
 HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
                                  const PlainHoistMap &hoist_map, int pt_level,
-                                 double pt_scale, bool suppress_bs_swap)
-    : pt_level_(pt_level), pt_scale_(pt_scale) {
+                                 double pt_scale, bool suppress_bs_swap,
+                                 bool compress_plaintexts)
+    : pt_level_(pt_level),
+      pt_scale_(pt_scale),
+      pt_np_(context->param_.LevelToNP(pt_level, context->param_.alpha_)) {
   AssertTrue(hoist_map.size() > 0, "Hoist: hoist_map should not be empty");
   if (kOptimizeAutomorphism && hoist_map.size() == 1 &&
       hoist_map.begin()->first == 0 && !suppress_bs_swap) {
@@ -59,10 +63,46 @@ HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
     ExtractBSIndices(hoist_map);
     CompilePlaintexts(context, hoist_map);
   }
+  if (compress_plaintexts) CompressPlaintexts(context->param_.log_degree_);
   if (!cm_populated_) {
     PopulateConstantMemory(context->param_);
     cm_populated_ = true;
   }
+}
+
+template <typename word>
+void HoistHandler<word>::CompressPlaintexts(int log_degree) {
+  const uint32_t initial_log = log_degree;
+  DeviceVector<uint32_t> common(1);
+  const auto stream = gpu::stream();
+  AssertTrue(cudaMemcpyAsync(common.data(), &initial_log, sizeof(initial_log),
+                             cudaMemcpyHostToDevice, stream) == cudaSuccess,
+             "Hoist: failed to initialize compression validation");
+  for (const auto &[g, plaintexts] : hoist_pt_map_) {
+    for (const auto &[b, pt] : plaintexts) {
+      const int size = pt.mx.size();
+      kernel::FindPlaintextCompressionLog<word>
+          <<<DivCeil(size, 256), 256, 0, stream>>>(
+              pt.mx.data(), size, log_degree, common.data());
+    }
+  }
+  uint32_t actual = 0;
+  AssertTrue(cudaMemcpyAsync(&actual, common.data(), sizeof(actual),
+                             cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+                 cudaStreamSynchronize(stream) == cudaSuccess,
+             "Hoist: plaintext compression validation failed");
+  if (actual == 0) return;
+  for (auto &[g, plaintexts] : hoist_pt_map_) {
+    for (auto &[b, pt] : plaintexts) {
+      const int size = pt.mx.size() >> actual;
+      Dv compact(size);
+      kernel::PackPlaintext<word><<<DivCeil(size, 256), 256, 0, stream>>>(
+          compact.data(), pt.mx.data(), size, actual);
+      // Replace the allocation; resize alone can retain the original capacity.
+      pt.mx = std::move(compact);
+    }
+  }
+  plaintext_log_stride_ = actual;
 }
 
 template <typename word>
@@ -177,16 +217,15 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
                                        const std::vector<int> &giant_steps,
                                        const std::map<int, Ct> &baby) const {
   const auto &first_ct = baby.begin()->second;
-  const auto &first_pt = hoist_pt_map_.at(giant_steps.front()).begin()->second;
   const NPInfo np = first_ct.GetNP();
-  const double scale = first_ct.GetScale() * first_pt.GetScale();
+  const double scale = first_ct.GetScale() * pt_scale_;
   int num_slots = first_ct.GetNumSlots();
   for (int g : giant_steps) {
     for (const auto &[b, pt] : hoist_pt_map_.at(g)) {
       const auto &ct = baby.at(b);
       AssertTrue(ct.GetNP() == np, "Hoist: baby-step primes mismatch");
-      context->AssertSameScale(scale, ct.GetScale() * pt.GetScale());
-      num_slots = Max(num_slots, ct.GetNumSlots(), pt.GetNumSlots());
+      context->AssertSameScale(scale, ct.GetScale() * pt_scale_);
+      num_slots = Max(num_slots, ct.GetNumSlots(), pt.num_slots);
     }
   }
   for (auto &[g, ct] : results) {
@@ -203,6 +242,7 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
     for (size_t bs = 0; bs < baby_steps.size(); bs += kernel::kFusedMaxBS) {
       const int num_bs = Min<int>(kernel::kFusedMaxBS, baby_steps.size() - bs);
       kernel::GSPointers<word> ptrs;
+      ptrs.log_stride = plaintext_log_stride_;
       for (int g = 0; g < num_gs; ++g) {
         const int giant = giant_steps[gs + g];
         const auto &pts = hoist_pt_map_.at(giant);
@@ -212,7 +252,7 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
           const int baby_step = baby_steps[bs + b];
           auto it = pts.find(baby_step);
           if (it == pts.end()) continue;
-          ptrs.plaintext[g][b] = it->second.mx_.data();
+          ptrs.plaintext[g][b] = it->second.mx.data();
           ptrs.baby_b[b] = baby.at(baby_step).bx_.data();
           ptrs.baby_a[b] = baby.at(baby_step).ax_.data();
         }
@@ -224,51 +264,74 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
 }
 
 template <typename word>
-void HoistHandler<word>::EvaluateSingleAccum(ConstContextPtr<word> context,
-                                             Ct &res,
-                                             const std::map<int, Ct> &bs,
-                                             const std::map<int, Pt> &pt_map,
-                                             bool inplace) const {
-  std::vector<std::vector<DvConstView<word>>> bs_bx_ax_view;
-  std::vector<DvConstView<word>> pt_mx_view;
-
-  double scale = 0;
-  int num_slots = 0;
-
-  NPInfo np;
-  bool first = true;
-  for (const auto &[bs_idx, pt] : pt_map) {
-    const auto &ct = bs.at(bs_idx);
-    if (first) {
-      scale = ct.GetScale() * pt.GetScale();
-      np = ct.GetNP();
-      first = false;
-    } else {
-      context->AssertSameScale(scale, ct.GetScale() * pt.GetScale());
-      AssertTrue(np.GetNumQ() == ct.GetNP().GetNumQ(),
-                 "Hoist: number of q primes mismatch");
-      AssertTrue(np.num_aux_ == ct.GetNP().num_aux_,
-                 "Hoist: number of p primes mismatch");
-      // we do not check for pt, but num primes must also match between
-      // pts but not necessarily between ct <-> pt
-    }
-    num_slots = Max(num_slots, pt.GetNumSlots(), ct.GetNumSlots());
-
-    bs_bx_ax_view.push_back(ct.ConstViewVector());
-    pt_mx_view.push_back(pt.ConstView());
+void HoistHandler<word>::EvaluateSingleAccum(
+    ConstContextPtr<word> context, Ct &res, const std::map<int, Ct> &bs,
+    const std::map<int, HoistPt> &pt_map, bool inplace) const {
+  const auto &first_ct = bs.at(pt_map.begin()->first);
+  const NPInfo np = first_ct.GetNP();
+  const double scale = first_ct.GetScale() * pt_scale_;
+  int num_slots = first_ct.GetNumSlots();
+  AssertTrue(pt_np_.num_main_ == np.num_main_ &&
+                 pt_np_.num_ter_ == np.num_ter_ &&
+                 pt_np_.num_aux_ >= np.num_aux_,
+             "Hoist: plaintext primes mismatch");
+  for (const auto &[b, pt] : pt_map) {
+    const auto &ct = bs.at(b);
+    AssertTrue(ct.GetNP() == np, "Hoist: baby-step primes mismatch");
+    context->AssertSameScale(scale, ct.GetScale() * pt_scale_);
+    num_slots = Max(num_slots, ct.GetNumSlots(), pt.num_slots);
   }
-
   res.RemoveRx();
   res.ModifyNP(np);
   res.SetScale(scale);
   res.SetNumSlots(num_slots);
-  std::vector<DvView<word>> res_bx_ax_view = res.ViewVector();
-  // Add res to last if inplace
-  if (inplace) {
-    bs_bx_ax_view.push_back(res.ConstViewVector());
+  const auto *primes = context->param_.GetPrimesPtr(np);
+  const auto *inv_primes = context->param_.GetInvPrimesPtr(np);
+  auto it = pt_map.begin();
+  bool accumulate = inplace;
+  while (it != pt_map.end()) {
+    kernel::GSPointers<word> ptrs;
+    ptrs.log_stride = plaintext_log_stride_;
+    ptrs.dst_b[0] = res.bx_.data();
+    ptrs.dst_a[0] = res.ax_.data();
+    int count = 0;
+    for (; count < kernel::kFusedMaxBS && it != pt_map.end(); ++count, ++it) {
+      const auto &ct = bs.at(it->first);
+      ptrs.baby_b[count] = ct.bx_.data();
+      ptrs.baby_a[count] = ct.ax_.data();
+      ptrs.plaintext[0][count] = it->second.mx.data();
+    }
+    kernel::LaunchGSFused(ptrs, count, 1, accumulate, primes, inv_primes,
+                          np.GetNumTotal() * context->param_.degree_);
+    accumulate = true;
   }
+}
 
-  context->elem_handler_.PAccum(res_bx_ax_view, np, bs_bx_ax_view, pt_mx_view);
+template <typename word>
+void HoistHandler<word>::MultPlaintext(ConstContextPtr<word> context, Ct &res,
+                                       const Ct &input,
+                                       const HoistPt &pt) const {
+  const NPInfo np = input.GetNP();
+  AssertTrue(np == pt_np_, "Hoist: plaintext primes mismatch");
+  AssertFalse(input.HasRx(), "Hoist: input should be relinearized");
+  const double scale = input.GetScale() * pt_scale_;
+  const int slots = Max(input.GetNumSlots(), pt.num_slots);
+  if (&res != &input) {
+    res.RemoveRx();
+    res.ModifyNP(np);
+  }
+  res.SetScale(scale);
+  res.SetNumSlots(slots);
+  kernel::GSPointers<word> ptrs;
+  ptrs.log_stride = plaintext_log_stride_;
+  ptrs.baby_b[0] = input.bx_.data();
+  ptrs.baby_a[0] = input.ax_.data();
+  ptrs.plaintext[0][0] = pt.mx.data();
+  ptrs.dst_b[0] = res.bx_.data();
+  ptrs.dst_a[0] = res.ax_.data();
+  kernel::LaunchGSFused(ptrs, 1, 1, false, context->param_.GetPrimesPtr(np),
+                        context->param_.GetInvPrimesPtr(np),
+                        np.GetNumTotal() * context->param_.degree_);
 }
 
 template <typename word>
@@ -287,7 +350,7 @@ void HoistHandler<word>::EvaluateFinalModDown(ConstContextPtr<word> context,
   int num_slots = input_num_slots;
   for (auto &[_, pt_map] : hoist_pt_map_) {
     for (auto &[_, pt] : pt_map) {
-      num_slots = Max(num_slots, pt.GetNumSlots());
+      num_slots = Max(num_slots, pt.num_slots);
     }
   }
   res.SetNumSlots(num_slots);
@@ -553,7 +616,7 @@ void HoistHandler<word>::EvaluateGiantStep(ConstContextPtr<word> context,
         pt_mult.at(0).ax_.ZeroExtend(num_aux_primes * degree);
         pt_mult.at(0).ModifyNP(q_p_prime_np);
         bx_pseudo = &pt_mult.at(0).bx_;
-        context->Mult(final_accum, pt_mult.at(0), pt);
+        MultPlaintext(context, final_accum, pt_mult.at(0), pt);
 
         inplace = true;
         continue;
@@ -571,7 +634,7 @@ void HoistHandler<word>::EvaluateGiantStep(ConstContextPtr<word> context,
           DvView<word>((*bx_pseudo).data(), num_q_primes * degree, 0)};
       context->elem_handler_.Add(pt_mult_bx_view_vec, q_prime_np,
                                  {pt_mult_bx_view}, bx_pseudo_view);
-      context->Mult(pt_mult.at(gs_idx), pt_mult.at(gs_idx), pt);
+      MultPlaintext(context, pt_mult.at(gs_idx), pt_mult.at(gs_idx), pt);
 
       ct_bx_ax_view.push_back(
           {pt_mult.at(gs_idx).BxConstView(), pt_mult.at(gs_idx).AxConstView()});
@@ -807,13 +870,11 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
                     np);  // Also reserve a final accumulator if GS=0 is absent.
   int num_slots = input.GetNumSlots();
   const double scale = input.GetScale() * pt_scale_;
+  AssertTrue(pt_np_ == np, "Hoist: plaintext primes mismatch");
   for (const auto &[g, plaintexts] : hoist_pt_map_) {
     accum.try_emplace(g, np);
-    for (const auto &[b, pt] : plaintexts) {
-      AssertTrue(pt.GetNP() == np, "Hoist: plaintext primes mismatch");
-      context->AssertSameScale(pt_scale_, pt.GetScale());
-      num_slots = Max(num_slots, pt.GetNumSlots());
-    }
+    for (const auto &[b, pt] : plaintexts)
+      num_slots = Max(num_slots, pt.num_slots);
   }
   for (auto &[g, ct] : accum) {
     ct.SetScale(scale);
@@ -823,6 +884,7 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
   const word *primes = param.GetPrimesPtr(np);
   const auto *inv_primes = param.GetInvPrimesPtr(np);
   kernel::BSGSPointers<word> ptrs;
+  ptrs.log_stride = plaintext_log_stride_;
   for (int k = 0; k < num_digits; ++k) {
     ptrs.modup[k] = modup[first_digit + k].data();
   }
@@ -849,7 +911,7 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
     for (const auto &[giant, pts] : hoist_pt_map_) {
       auto it = pts.find(rotation);
       if (it != pts.end()) {
-        ptrs.plaintext[g * kernel::kFusedMaxBS + b] = it->second.mx_.data();
+        ptrs.plaintext[g * kernel::kFusedMaxBS + b] = it->second.mx.data();
       }
       ++g;
     }
