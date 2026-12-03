@@ -28,9 +28,17 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
 }
 
 template <typename word>
-std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
+std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag,
+                                                    bool is_stc) const {
   AssertTrue(IsPowOfTwo(num_diag) || IsPowOfTwo(num_diag + 1),
              "Invalid number of diagonals for EvalSpecialFFT");
+  // Use wider baby steps for the full-slot 5+5+5 StC-first split.
+  if (is_stc && sizeof(word) == 4 && boot_param_.stc_first_ && full_slot_ &&
+      num_slots_ == (1 << 15) && boot_param_.num_stc_levels_ == 3) {
+    constexpr int bs = 32;
+    return {bs, DivCeil(num_diag, bs)};
+  }
+
   // this is somewhat heuristic
   int bs, gs;
   if (num_diag <= 4) {
@@ -229,7 +237,7 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == num_cts_phases - 1) num_eff_diag += 1;
-    auto [bs, gs] = BSGSSplit(num_eff_diag);
+    auto [bs, gs] = BSGSSplit(num_eff_diag, /*is_stc=*/false);
 
     // std::cout << "CtS phase " << i << ": bs = " << bs << ", gs = " << gs
     //          << std::endl;
@@ -288,7 +296,7 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == 0) num_eff_diag += 1;
-    auto [bs, gs] = BSGSSplit(num_eff_diag);
+    auto [bs, gs] = BSGSSplit(num_eff_diag, /*is_stc=*/true);
 
     // std::cout << "StC phase " << i << ": bs = " << bs << ", gs = " << gs
     //          << std::endl;

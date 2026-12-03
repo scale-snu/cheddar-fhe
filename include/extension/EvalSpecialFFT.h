@@ -39,7 +39,7 @@ class EvalSpecialFFT {
   std::vector<StripedMatrix> plain_fft_stages_;
   std::vector<StripedMatrix> plain_ifft_stages_;
 
-  std::pair<int, int> BSGSSplit(int num_diag) const;
+  std::pair<int, int> BSGSSplit(int num_diag, bool is_stc) const;
   void PopulatePlainMatrices(ConstContextPtr<word> context);
   void PreparePlaintexts(ConstContextPtr<word> context);
 
