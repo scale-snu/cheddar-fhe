@@ -18,10 +18,12 @@ struct BootParameter {
    * @param mod_coefficients Chebyshev coefficients in ascending degree order
    * @param log_message_ratio approximately log2(q0 / scale to target at the
    * lowest level). The coefficients must match this input normalization.
+   * @param stc_first whether to apply SlotToCoeff before ModRaise
    */
   BootParameter(int max_level, int num_cts_levels, int num_stc_levels,
                 std::vector<double> mod_coefficients, int log_message_ratio = 5,
-                int num_double_angle = 3, int initial_K = 2);
+                int num_double_angle = 3, int initial_K = 2,
+                bool stc_first = false);
 
   // Checks dimension, level compatibility, and runtime support before GPU
   // context allocation.
@@ -38,6 +40,7 @@ struct BootParameter {
   const std::vector<double> mod_coefficients_;
   const int num_double_angle_;
   const int initial_K_;
+  const bool stc_first_;
 
   /**
    * @brief Get the level consumption for EvalMod
@@ -82,11 +85,11 @@ struct BootParameter {
    */
   int GetStartLevel() const;
 
+  // Minimum level required on the input ciphertext.
+  int GetInputLevel() const;
+
   /**
-   * @brief Get the output level after StC. default_encryption_level_ instead
-   * matches GetStCStartLevel().
-   *
-   * @return int the ending level for bootstrapping
+   * @brief Get the output level after bootstrapping.
    */
   int GetEndLevel() const;
 };

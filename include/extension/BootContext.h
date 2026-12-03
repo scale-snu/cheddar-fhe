@@ -41,11 +41,11 @@ class BootContext : public Context<word>,
   using Pt = Plaintext<word>;
   using Evk = EvaluationKey<word>;
 
-  int log_scaleup_;
   Constant<word> scaleup_const_;
 
   double cts_const_;
   double stc_const_;
+  double eval_mod_gain_ = 1.0;
 
   DeviceVector<word> mod_max_intt_const_;
 
@@ -105,7 +105,8 @@ class BootContext : public Context<word>,
    *
    * @param num_slots number of slots in the ciphertext to be bootstrapped
    * @param variant boot variant (BootVariant::kNormal (default) /
-   * BootVariant::kImaginaryRemoving / BootVariant::kMergeTwoReal)
+   * BootVariant::kImaginaryRemoving / BootVariant::kMergeTwoReal). StC-first
+   * supports kNormal.
    */
   void PrepareEvalSpecialFFT(int num_slots,
                              BootVariant variant = BootVariant::kNormal);

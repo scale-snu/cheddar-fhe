@@ -40,8 +40,10 @@ class EvalMod {
    *
    * @param context CKKS context (should actually point to a BootContext)
    * @param boot_param bootstrapping parameters
+   * @param output_gain Multiplier for the value computed by EvalMod.
    */
-  EvalMod(ConstContextPtr<word> context, const BootParameter &boot_param);
+  EvalMod(ConstContextPtr<word> context, const BootParameter &boot_param,
+          double output_gain = 1.0);
 
   EvalMod(const EvalMod &) = delete;
   EvalMod &operator=(const EvalMod &) = delete;

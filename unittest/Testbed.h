@@ -238,13 +238,16 @@ class Testbed : public testing::TestWithParam<const char *> {
         Check(value.is_number(), "mod_coefficients must contain numbers");
         coefficients.push_back(value.get<double>());
       }
+      const auto stc_first = json_data.find("stc_first");
+      Check(stc_first == json_data.end() || stc_first->is_boolean(),
+            "stc_first must be a boolean");
       context_ = BootContext<word>::Create(
           *param_,
-          BootParameter(param_->max_level_, read_int("num_cts_levels", 0),
-                        read_int("num_stc_levels", 0), std::move(coefficients),
-                        read_int("log_message_ratio", 5),
-                        read_int("num_double_angle", 3),
-                        read_int("initial_K", 2)));
+          BootParameter(
+              param_->max_level_, read_int("num_cts_levels", 0),
+              read_int("num_stc_levels", 0), std::move(coefficients),
+              read_int("log_message_ratio", 5), read_int("num_double_angle", 3),
+              read_int("initial_K", 2), json_data.value("stc_first", false)));
     } else {
       context_ = Context<word>::Create(*param_);
     }

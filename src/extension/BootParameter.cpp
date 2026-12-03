@@ -32,7 +32,7 @@ BootParameter::BootParameter(int max_level, int num_cts_levels,
                              int num_stc_levels,
                              std::vector<double> mod_coefficients,
                              int log_message_ratio, int num_double_angle,
-                             int initial_K)
+                             int initial_K, bool stc_first)
     : max_level_{max_level},
       num_cts_levels_{num_cts_levels},
       num_stc_levels_{num_stc_levels},
@@ -40,7 +40,8 @@ BootParameter::BootParameter(int max_level, int num_cts_levels,
       mod_coefficients_{
           detail::ValidateCoefficients(std::move(mod_coefficients))},
       num_double_angle_{num_double_angle},
-      initial_K_{initial_K} {
+      initial_K_{initial_K},
+      stc_first_{stc_first} {
   AssertTrue(max_level_ >= 0, "max_level must be nonnegative");
   AssertTrue(num_cts_levels_ >= 2 && num_stc_levels_ >= 2,
              "CtS and StC each require at least two levels");
@@ -54,15 +55,16 @@ BootParameter::BootParameter(int max_level, int num_cts_levels,
   AssertTrue(num_cts_levels_ <= max_level_, "CtS exceeds the available levels");
   AssertTrue(GetNumEvalModLevels() <= GetEvalModStartLevel(),
              "EvalMod exceeds the available levels");
-  AssertTrue(num_stc_levels_ <= GetStCStartLevel(),
+  AssertTrue(GetInputLevel() <= GetEndLevel(),
              "StC exceeds the available levels");
 }
 
 void BootParameter::ValidateForContext(int log_degree,
                                        int default_encryption_level) const {
   AssertTrue(log_degree > 0 && log_degree <= 30, "invalid ring log_degree");
-  AssertTrue(default_encryption_level == GetStCStartLevel(),
-             "default_encryption_level must equal the StC start level");
+  const int application_level = stc_first_ ? GetEndLevel() : GetStCStartLevel();
+  AssertTrue(default_encryption_level == application_level,
+             "default_encryption_level must match the application chain");
 }
 
 int BootParameter::GetNumEvalModLevels() const {
@@ -75,11 +77,16 @@ int BootParameter::GetEvalModStartLevel() const {
   return max_level_ - num_cts_levels_;
 }
 int BootParameter::GetStCStartLevel() const {
-  return GetEvalModStartLevel() - GetNumEvalModLevels();
+  return stc_first_ ? num_stc_levels_
+                    : GetEvalModStartLevel() - GetNumEvalModLevels();
 }
 int BootParameter::GetStartLevel() const { return max_level_; }
+int BootParameter::GetInputLevel() const {
+  return stc_first_ ? num_stc_levels_ : 0;
+}
 int BootParameter::GetEndLevel() const {
-  return GetStCStartLevel() - num_stc_levels_;
+  return GetEvalModStartLevel() - GetNumEvalModLevels() -
+         (stc_first_ ? 0 : num_stc_levels_);
 }
 
 }  // namespace cheddar

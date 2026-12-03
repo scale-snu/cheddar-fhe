@@ -28,6 +28,10 @@ class EvalSpecialFFT {
   const double cts_const_;
   const double stc_const_;
   const bool full_slot_;
+  // The StC after EvalMod recombines the packed halves.
+  // TODO: Adjust EvalMod coefficients and double-angle constants to support
+  // packing in StC-first without consuming an extra level.
+  const bool pack_real_imag_;
 
   std::vector<LinearTransform<word>> cts_phases_;
   std::vector<LinearTransform<word>> stc_phases_;

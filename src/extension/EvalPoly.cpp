@@ -149,8 +149,10 @@ AXYPBZ<word>::AXYPBZ(ConstContextPtr<word> context, int a, double b,
 // a * x * y + b
 template <typename word>
 AXYPBZ<word>::AXYPBZ(ConstContextPtr<word> context, int a, double b,
-                     int x_level, double x_scale, int y_level, double y_scale)
+                     int x_level, double x_scale, int y_level, double y_scale,
+                     bool fuse_relinearize_rescale)
     : has_z_{false},
+      fuse_relinearize_rescale_{fuse_relinearize_rescale},
       x_level_{x_level},
       x_scale_{x_scale},
       y_level_{y_level},
@@ -239,7 +241,13 @@ void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
   if (has_b_) {  // b != 0.0
     context->Add(tmp1, tmp1, b_);
   }  // else, b == 0.0
-  context->RelinearizeRescale(res, tmp1, mult_key);
+
+  if (fuse_relinearize_rescale_) {
+    context->RelinearizeRescale(res, tmp1, mult_key);
+  } else {
+    context->Relinearize(tmp1, tmp1, mult_key);
+    context->Rescale(res, tmp1);
+  }
 
   res.SetScale(final_scale_);
 }

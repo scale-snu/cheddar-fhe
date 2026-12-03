@@ -7,7 +7,9 @@ namespace cheddar {
 
 template <typename word>
 EvalMod<word>::EvalMod(ConstContextPtr<word> context,
-                       const BootParameter &boot_param) {
+                       const BootParameter &boot_param, double output_gain) {
+  AssertTrue(std::isfinite(output_gain) && output_gain > 0.,
+             "Invalid EvalMod output gain");
   // Do not check here, checking handled by the BootContext
   int start_level = boot_param.GetEvalModStartLevel();
   int num_double_angle = boot_param.num_double_angle_;
@@ -22,7 +24,10 @@ EvalMod<word>::EvalMod(ConstContextPtr<word> context,
   context->encoder_.EncodeConstant(initial_const_, start_level, start_scale_,
                                    -0.25 / actual_K);
 
-  const auto &mod_coefficients = boot_param.mod_coefficients_;
+  // Each double-angle step squares the amplitude.
+  const double amplitude = std::pow(output_gain, 1.0 / double_angle_ratio);
+  auto mod_coefficients = boot_param.mod_coefficients_;
+  for (double &coefficient : mod_coefficients) coefficient *= amplitude;
   int mod_levels = Log2Ceil(mod_coefficients.size());
 
   double target_scale = start_scale_;
@@ -31,19 +36,23 @@ EvalMod<word>::EvalMod(ConstContextPtr<word> context,
                    context->param_.GetRescalePrimeProd(start_level - i);
   }
 
-  mod_functions_.emplace_back(boot_param.mod_coefficients_, start_level,
-                              start_scale_, target_scale, true);
+  mod_functions_.emplace_back(mod_coefficients, start_level, start_scale_,
+                              target_scale, true);
   mod_functions_[0].Compile(context);
 
   // TODO(jongmin.kim): add support for other evalmod functions.
 
-  double sqrt2pi = std::pow(0.5 / M_PI, 1.0 / double_angle_ratio);
+  double sqrt2pi = std::pow(0.5 / M_PI, 1.0 / double_angle_ratio) * amplitude;
   for (int i = 0; i < num_double_angle; i++) {
     // 2 x^2 - 1
     sqrt2pi *= sqrt2pi;
     int double_angle_level = start_level - mod_levels - i;
+    // Rescale separately at the end of StC-first to reduce ModDown noise.
+    const bool fuse_relinearize_rescale =
+        !boot_param.stc_first_ || i + 1 < num_double_angle;
     double_angle_.emplace_back(context, 2, -sqrt2pi, double_angle_level,
-                               target_scale, double_angle_level, target_scale);
+                               target_scale, double_angle_level, target_scale,
+                               fuse_relinearize_rescale);
     target_scale = target_scale * target_scale /
                    context->param_.GetRescalePrimeProd(double_angle_level);
   }
