@@ -8,8 +8,11 @@
 namespace cheddar {
 
 template <typename word>
-void HoistHandler<word>::ExtractBSIndices(const PlainHoistMap &hoist_map) {
-  for (const auto &[_, bs_map] : hoist_map) {
+void HoistHandler<word>::ExtractRotationIndices(const PlainHoistMap &hoist_map) {
+  bs_indices_.clear();
+  gs_indices_.clear();
+  for (const auto &[gs_idx, bs_map] : hoist_map) {
+    gs_indices_.push_back(gs_idx);
     for (const auto &[bs_idx, _] : bs_map) {
       bs_indices_.insert(bs_idx);
     }
@@ -21,7 +24,6 @@ void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
                                            const PlainHoistMap &hoist_map) {
   for (const auto &[gs_idx, bs_map] : hoist_map) {
     hoist_pt_map_.try_emplace(gs_idx, std::map<int, HoistPt>{});
-    gs_indices_.push_back(gs_idx);
     for (const auto &[bs_idx, message] : bs_map) {
       Pt encoded;
       context->encoder_.Encode(encoded, pt_level_, pt_scale_, message,
@@ -31,7 +33,6 @@ void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
           HoistPt{std::move(encoded.mx_), encoded.GetNumSlots()});
     }
   }
-  std::sort(gs_indices_.begin(), gs_indices_.end());
 }
 
 template <typename word>
@@ -43,9 +44,11 @@ HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
       pt_scale_(pt_scale),
       pt_np_(context->param_.LevelToNP(pt_level, context->param_.alpha_)) {
   AssertTrue(hoist_map.size() > 0, "Hoist: hoist_map should not be empty");
-  if (kOptimizeAutomorphism && hoist_map.size() == 1 &&
-      hoist_map.begin()->first == 0 && !suppress_bs_swap) {
-    // when gs = 1, swap bs and gs.
+  ExtractRotationIndices(hoist_map);
+  // Keep larger BS sets in BS order for the split evaluator.
+  if (kOptimizeAutomorphism && !suppress_bs_swap && gs_indices_.size() == 1 &&
+      gs_indices_.front() == 0 && bs_indices_.size() <= kernel::kBSGSMaxBS &&
+      !CanFuseBSGS(context->param_, context->param_.LevelToNP(pt_level_))) {
     PlainHoistMap optimized;
 
     for (const auto &[bs_idx, msg] : hoist_map.begin()->second) {
@@ -57,10 +60,9 @@ HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
         optimized[bs_idx][0][(i + bs_idx) % msg_size] = msg.at(i);
       }
     }
-    ExtractBSIndices(optimized);
+    ExtractRotationIndices(optimized);
     CompilePlaintexts(context, optimized);
   } else {
-    ExtractBSIndices(hoist_map);
     CompilePlaintexts(context, hoist_map);
   }
   if (compress_plaintexts) CompressPlaintexts(context->param_.log_degree_);
@@ -141,8 +143,10 @@ bool HoistHandler<word>::CanFuseBSGS(const Parameter<word> &param,
   const int num_bs = bs_indices_.size();
   const int num_gs = gs_indices_.size();
   if ((num_bs == 1 && *bs_indices_.begin() == 0) ||
-      (num_gs == 1 && gs_indices_.front() == 0) ||
-      num_bs > kernel::kFusedMaxBS || num_gs > kernel::kFusedMaxGS)
+      (num_gs == 1 && gs_indices_.front() == 0 &&
+       num_bs <= kernel::kFusedMaxBS) ||
+      num_gs > kernel::kFusedMaxGS || num_bs > kernel::kBSGSMaxBS ||
+      num_bs * num_gs > kernel::kBSGSMaxPlaintexts)
     return false;
 
   const int prime_offset = param.GetMaxNumTer() - input_np.num_ter_;
@@ -836,9 +840,6 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
   // Terminal-prime changes can leave whole decomposition digits unused.
   const int first_digit = prime_offset / num_p;
   const int num_digits = beta - first_digit;
-  AssertTrue(num_bs <= kernel::kFusedMaxBS && num_gs <= kernel::kFusedMaxGS &&
-                 num_digits > 0 && num_digits <= kernel::kFusedMaxKM,
-             "Hoist: incompatible fused execution");
   AssertTrue(input_np == param.LevelToNP(pt_level_),
              "Hoist: input level mismatch");
   AssertFalse(input.HasRx(), "Hoist: input should be relinearized");
@@ -888,6 +889,10 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
   for (int k = 0; k < num_digits; ++k) {
     ptrs.modup[k] = modup[first_digit + k].data();
   }
+  for (int g = 0; g < num_gs; ++g) {
+    ptrs.dst_b[g] = accum.at(gs_indices_[g]).bx_.data();
+    ptrs.dst_a[g] = accum.at(gs_indices_[g]).ax_.data();
+  }
   int b = 0;
   for (int rotation : bs_indices_) {
     AssertTrue(rotation >= 0 && rotation < degree / 2,
@@ -908,22 +913,22 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
       }
     }
     int g = 0;
-    for (const auto &[giant, pts] : hoist_pt_map_) {
-      auto it = pts.find(rotation);
-      if (it != pts.end()) {
-        ptrs.plaintext[g * kernel::kFusedMaxBS + b] = it->second.mx.data();
-      }
+    for (const auto &[_, pts] : hoist_pt_map_) {
+      const auto it = pts.find(rotation);
+      if (it != pts.end()) ptrs.plaintext[b * num_gs + g] = it->second.mx.data();
       ++g;
     }
     ++b;
   }
-  for (int g = 0; g < num_gs; ++g) {
-    ptrs.dst_b[g] = accum.at(gs_indices_[g]).bx_.data();
-    ptrs.dst_a[g] = accum.at(gs_indices_[g]).ax_.data();
-  }
   kernel::LaunchBSGSFused(ptrs, num_bs, num_gs, num_digits, primes, inv_primes,
                           num_q, pseudo_b.data(), zero_a.data(),
                           np.GetNumTotal() * degree);
+
+  if (num_gs == 1 && gs_indices_.front() == 0) {
+    EvaluateFinalModDown(context, res, accum.at(0), input.GetNumSlots(),
+                         input.GetScale());
+    return;
+  }
   const bool gs_idx_0_exists = hoist_pt_map_.count(0) != 0;
   Ct *final_accum = &accum.at(0);
   Ct tmp;

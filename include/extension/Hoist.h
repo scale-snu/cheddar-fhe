@@ -55,7 +55,7 @@ class HoistHandler {
   std::map<int, std::map<int, HoistPt>> hoist_pt_map_;
 
   // initialization-related methods
-  void ExtractBSIndices(const PlainHoistMap &hoist_map);
+  void ExtractRotationIndices(const PlainHoistMap &hoist_map);
   void CompilePlaintexts(ConstContextPtr<word> context,
                          const PlainHoistMap &hoist_map);
   void CompressPlaintexts(int log_degree);

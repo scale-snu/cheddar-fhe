@@ -9,9 +9,10 @@ namespace cheddar {
 namespace kernel {
 
 // Bounded by-value descriptors avoid temporary GPU pointer tables and copies.
-// These bounds only select the fast path; larger transforms use split kernels.
 constexpr int kFusedMaxGS = 8;
 constexpr int kFusedMaxBS = 8;
+constexpr int kBSGSMaxBS = 32;
+constexpr int kBSGSMaxPlaintexts = 128;
 constexpr int kFusedMaxKM = 4;
 constexpr int kSplitMaxKM = 16;
 constexpr int kHoistBlockSize = 256;
@@ -41,17 +42,17 @@ template <typename word>
 struct BSGSPointers {
   int log_stride = 0;
   const word *modup[kFusedMaxKM]{};
-  const word *key_b[kFusedMaxBS * kFusedMaxKM]{};
-  const word *key_a[kFusedMaxBS * kFusedMaxKM]{};
-  const word *plaintext[kFusedMaxGS * kFusedMaxBS]{};
+  const word *key_b[kBSGSMaxBS * kFusedMaxKM]{};
+  const word *key_a[kBSGSMaxBS * kFusedMaxKM]{};
+  const word *plaintext[kBSGSMaxPlaintexts]{};
   word *dst_b[kFusedMaxGS]{};
   word *dst_a[kFusedMaxGS]{};
-  int key_extra[kFusedMaxBS]{};
-  uint32_t galois[kFusedMaxBS]{};
+  int key_extra[kBSGSMaxBS]{};
+  uint32_t galois[kBSGSMaxBS]{};
 };
 
 // Descriptors must also fit the 4KiB kernel-argument limit of older
-// supported GPUs. Larger transforms are handled in bounded batches.
+// supported GPUs.
 static_assert(sizeof(BSPointers<uint64_t>) + 128 < 4096);
 static_assert(sizeof(GSPointers<uint64_t>) + 128 < 4096);
 static_assert(sizeof(BSGSPointers<uint64_t>) + 128 < 4096);
@@ -226,7 +227,7 @@ __global__ void BSGSFusedKernel(
     for (int g = 0; g < GSPerLane; ++g) {
       const int giant = tile.group * GSPerLane + g;
       if (giant >= num_gs) continue;
-      const word *pt = ptrs.plaintext[giant * kFusedMaxBS + b];
+      const word *pt = ptrs.plaintext[b * num_gs + giant];
       if (pt == nullptr) continue;
       const word m = LoadHoistPlaintext(pt, i, ptrs.log_stride);
       sums_b[g] = basic::Add(sums_b[g],
@@ -280,12 +281,12 @@ void LaunchBSGSFused(const BSGSPointers<word> &ptrs, int num_bs, int num_gs,
   const int grid = (total_size / kHoistBlockSize) << (5 - log_lanes);
   if (num_gs <= 4) {
     BSGSFusedKernel<word, 2><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
-        ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
-        pseudo_b, zero_a, log_lanes);
+        ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q, pseudo_b,
+        zero_a, log_lanes);
   } else {
     BSGSFusedKernel<word, 4><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
-        ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
-        pseudo_b, zero_a, log_lanes);
+        ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q, pseudo_b,
+        zero_a, log_lanes);
   }
 }
 
