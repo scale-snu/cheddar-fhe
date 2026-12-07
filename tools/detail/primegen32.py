@@ -1,5 +1,8 @@
-import numpy as np
 import argparse
+import json
+import sys
+
+import numpy as np
 
 
 def log_diff(a, b):
@@ -37,6 +40,8 @@ class PrimeList:
         return pos_interpreted
 
     def sample_aux(self, num: int) -> list:
+        if not 0 <= num <= len(self.list_low) + len(self.list_high):
+            raise ValueError('not enough primes for the requested auxiliary base')
         len_list_high = len(self.list_high)
         aux_list = []
         for i in range(min(num, len_list_high)):
@@ -54,6 +59,8 @@ class PrimeList:
             return []
         if num < 0:
             raise ValueError("num should be positive")
+        if num > len(self.list_low) + len(self.list_high):
+            raise ValueError('not enough primes in the selected bit-size pool')
         primes = []
 
         if num == 1:
@@ -113,21 +120,22 @@ class PrimeList:
             # be the same as the target
             log_scale_diff = np.log2(sampled) - target_prime_scale
             log_scale_diff /= (num - i - 1)
-            new_target_prime_log_scale_list = [
-                target_prime_log_scale_list[i + 1] + log_scale_diff
-                for i in range(num - i - 1)
+            target_prime_log_scale_list = [
+                target - log_scale_diff
+                for target in target_prime_log_scale_list[1:]
             ]
-            target_prime_log_scale_list = new_target_prime_log_scale_list
 
         return primes
 
     def find_best_match(self, log_scale: float, pop: bool = True) -> int:
         if log_scale < self.log_scale_min:
-            print("log_scale too low, but continuing anyway...")
+            print("log_scale too low, but continuing anyway...", file=sys.stderr)
         if log_scale > self.log_scale_max:
-            print("log_scale too high, but continuing anyway...")
+            print("log_scale too high, but continuing anyway...", file=sys.stderr)
 
         prime_list = np.concatenate((self.list_low, self.list_high))
+        if len(prime_list) == 0:
+            raise ValueError('the selected prime pool is exhausted')
 
         target = np.exp2(log_scale)
         low = 0
@@ -313,11 +321,11 @@ class State:
                  ref_log_scale: int,
                  num_terminal: int = 0,
                  num_main: int = 0,
-                 irregular_base: list = []):
+                 irregular_base: list = None):
         self.ref_log_scale = ref_log_scale
         self.num_terminal = num_terminal
         self.num_main = num_main
-        self.irregular_base = irregular_base
+        self.irregular_base = [] if irregular_base is None else irregular_base
 
     def copy(self):
         return State(self.ref_log_scale, self.num_terminal, self.num_main,
@@ -351,11 +359,12 @@ default_initial_state = {
     35: State(35, 2, 0, []),
     40: State(40, 2, 0, []),
     45: State(45, 0, 1, [8519681]),
-    50: State(50, 0, 0, prime_dict[29].sample_many_primes(58, 2))
+    50: State(50, 0, 0, [])
 }
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='BitPacker')
+    parser = argparse.ArgumentParser(
+        description="Generate Cheddar's 32-bit prime chains (N = 2^16).")
     parser.add_argument('--log_scale',
                         type=int,
                         default=35,
@@ -388,14 +397,40 @@ if __name__ == "__main__":
                         type=int,
                         default=0,
                         help='additional main base primes')
+    parser.add_argument('--stc_level', type=int, default=3,
+                        help='StC levels recorded in the JSON output')
+    parser.add_argument('--dense_hamming_weight', type=int, default=32768)
+    parser.add_argument('--sparse_hamming_weight', type=int, default=32)
+    parser.add_argument('--format', choices=['text', 'json'], default='text',
+                        help='JSON output needs EvalMod coefficients before use')
 
     args = parser.parse_args()
+    diagnostics = sys.stderr if args.format == 'json' else sys.stdout
+
+    def report(*values):
+        print(*values, file=diagnostics)
+
+    if min(args.normal_level, args.evalmod_level, args.cts_level,
+           args.additional_terminal_base, args.additional_main_base) < 0:
+        parser.error('level counts and additional bases must be nonnegative')
+    if args.dnum <= 0:
+        parser.error('dnum must be positive')
+    if not 0 < args.sparse_hamming_weight <= args.dense_hamming_weight <= 65536:
+        parser.error('require 0 < sparse_hamming_weight <= '
+                     'dense_hamming_weight <= 65536')
+    if args.dense_hamming_weight < 32:
+        parser.error('the current parameter loader requires dense weight >= 32')
+    boot = args.evalmod_level > 0 and args.cts_level > 0
+    if boot and not 2 <= args.stc_level <= args.normal_level:
+        parser.error('StC needs at least two levels within normal_level')
+    if boot and args.cts_level < 2:
+        parser.error('CtS needs at least two levels')
     log_scale = args.log_scale
     if log_scale not in supported_log_scale:
-        raise ValueError(f"Log scale {log_scale} not supported")
+        parser.error(f"log scale {log_scale} not supported")
     evalmod_log_scale = args.evalmod_log_scale
     if evalmod_log_scale not in supported_ds_scale:
-        raise ValueError(f"EvalMod log scale {evalmod_log_scale} not supported")
+        parser.error(f"EvalMod log scale {evalmod_log_scale} not supported")
     normal_level = args.normal_level
     evalmod_level = args.evalmod_level
     cts_level = args.cts_level
@@ -411,6 +446,8 @@ if __name__ == "__main__":
 
     # Initialize the configurations
     state_list.append(default_initial_state[log_scale].copy())
+    if log_scale == 50:
+        state_list[0].irregular_base = prime_dict[29].sample_many_primes(58, 2)
     state_list[0].num_terminal += args.additional_terminal_base
     state_list[0].num_main += args.additional_main_base
 
@@ -486,28 +523,23 @@ if __name__ == "__main__":
         if max_num_terminal != len(terminal_primes):
             raise ValueError("sup primes length mismatch")
 
-    state_list_str = "{"
-    for i in range(normal_level):
-        state_list_str += str(state_list[i]) + ", "
-    state_list_str += str(state_list[normal_level])
-
     evalmod_primes = []
     cts_primes = []
 
     if evalmod_level == 0 or cts_level == 0:
-        state_list_str += "}"
-        print("EvalMod or CtS levels are 0")
-        print("I presume you are not supporting bootstrapping.")
-        print()
-        print("Normal log_scale list:", log_scale_list)
+        report("EvalMod or CtS levels are 0")
+        report("I presume you are not supporting bootstrapping.")
+        report()
+        report("Normal log_scale list:", log_scale_list)
     elif max_num_main != state_list[normal_level].num_main:
-        print("Current level cannot be the maximum normal level")
-        print("Try adjusting --normal_level, --additional_terminal_base,",
-              "or --additional_main_base")
-        exit(1)
+        # EvalMod primes are appended after all allocated normal main primes.
+        # Start at that boundary so each +2 step selects the new EvalMod pair.
+        parser.error(
+            f"normal level {normal_level} uses {state_list[normal_level].num_main} "
+            f"main primes, but earlier normal levels require {max_num_main}; "
+            "adjust --normal_level or the additional bases before appending EvalMod")
     else:
         evalmod_log_scale_list = [evalmod_log_scale]
-        state_list_str += ", "
 
         # while we have used traversed the levels from the lowest to the highest,
         # we will traverse the levels from the highest to the lowest for EvalMod
@@ -527,18 +559,23 @@ if __name__ == "__main__":
         final_state = state_list[normal_level].copy()
         for i in range(evalmod_level):
             final_state.num_main += 2
-            state_list_str += str(final_state) + ", "
+            state_list.append(final_state.copy())
 
         # CtS basically follows the evalmod scale, but we may need to lower it depending
         # on the number of supporting primes reduced in CtS
         num_terminal_primes_in_cts = max_num_terminal - state_list[
             normal_level].num_terminal
         num_cts_primes = 2 * cts_level - num_terminal_primes_in_cts
+        if num_cts_primes <= 0:
+            parser.error('CtS needs more levels to restore the terminal primes')
         cts_prime_log_scale = (
             evalmod_log_scale * cts_level -
             num_terminal_primes_in_cts * sup_log_scale) // num_cts_primes
         if cts_prime_log_scale >= aux_scale:
             cts_prime_log_scale = aux_scale - 1
+        if cts_prime_log_scale not in prime_dict:
+            parser.error(f'no prime pool for the CtS target of '
+                         f'{cts_prime_log_scale} bits; adjust CtS levels')
         # Just perform greedy search for CtS primes
         for i in range(num_cts_primes):
             cts_primes.append(prime_dict[cts_prime_log_scale].find_best_match(
@@ -554,8 +591,7 @@ if __name__ == "__main__":
         # Adding state list for CtS
         num_cts_primes_left = num_cts_primes
         if num_cts_primes_left == 1:
-            print("Failed! Try increasing cts levels")
-            exit(1)
+            parser.error("try increasing CtS levels")
         compensation = 0
         for i in range(cts_level):
             # it's kind of tricky here...
@@ -567,39 +603,41 @@ if __name__ == "__main__":
                 compensation = 1
             elif num_cts_primes_left >= 2:
                 if compensation != 0:
-                    print("Something went wrong...")
+                    parser.error("inconsistent CtS compensation")
                 final_state.num_main += 2
                 num_cts_primes_left -= 2
             elif num_cts_primes_left == 1:
-                print("Something went wrong...")
-                exit(1)
+                parser.error("cannot rescale a single remaining CtS prime")
             else:  # num_cts_primes_lest == 0
                 if compensation != 0:
                     final_state.num_terminal += 1
                 else:
                     final_state.num_terminal += 2
                 compensation = 0
-            state_list_str += str(final_state)
-            if i != cts_level - 1:
-                state_list_str += ", "
-        state_list_str += "}"
+            state_list.append(final_state.copy())
 
-        print("Normal log_scale list:", log_scale_list)
-        print("EvalMod log_scale list:", evalmod_log_scale_list)
-        print(f"CtS log_scale: {sup_log_scale} * {num_terminal_primes_in_cts}",
+        report("Normal log_scale list:", log_scale_list)
+        report("EvalMod log_scale list:", evalmod_log_scale_list)
+        report(f"CtS log_scale: {sup_log_scale} * {num_terminal_primes_in_cts}",
               f"+ {cts_prime_log_scale} * {num_cts_primes}",
               f"~= {actual_cts_log_scale} * {cts_level}")
 
     q_primes = irregular_base_primes + main_primes + evalmod_primes + cts_primes
     num_q_t = len(q_primes) + len(terminal_primes)
     num_aux = (num_q_t + dnum - 1) // dnum
+    short_base_size = (len(irregular_base_primes)
+                       + state_list[0].num_main - args.additional_main_base
+                       + state_list[0].num_terminal - args.additional_terminal_base)
+    if num_aux < short_base_size:
+        parser.error('auxiliary base is smaller than the short base; reduce dnum')
 
     aux_primes = prime_dict[aux_scale].sample_aux(num_aux)
 
-    print("Q primes:", q_primes)
-    print("T primes:", terminal_primes)
-    print("P primes:", aux_primes)
-    print("State list (num_main + irr_base, num_terminal):", state_list_str)
+    report("Q primes:", q_primes)
+    report("T primes:", terminal_primes)
+    report("P primes:", aux_primes)
+    state_list_str = "{" + ", ".join(map(str, state_list)) + "}"
+    report("State list (num_main + irr_base, num_terminal):", state_list_str)
 
     log_q = 0
     log_p = 0
@@ -610,9 +648,33 @@ if __name__ == "__main__":
     for p in aux_primes:
         log_p += np.log2(p)
 
-    print("Num Q primes:", num_q_t)
-    print("Num P primes:", num_aux)
-    print("dnum:", dnum)
-    print("logQ:", log_q)
-    print("logP:", log_p)
-    print("logPQ:", log_p + log_q)
+    report("Num Q primes:", num_q_t)
+    report("Num P primes:", num_aux)
+    report("Requested dnum:", dnum)
+    report("Actual dnum:", (num_q_t + num_aux - 1) // num_aux)
+    report("logQ:", log_q)
+    report("logP:", log_p)
+    report("logPQ:", log_p + log_q)
+
+    if args.format == 'json':
+        level_config = [[len(s.irregular_base) + s.num_main, s.num_terminal]
+                        for s in state_list]
+        if level_config[-1] != [len(q_primes), len(terminal_primes)]:
+            parser.error('the final level must contain all main and terminal primes')
+        data = {
+            'log_degree': 16,
+            'log_default_scale': log_scale,
+            'boot': boot,
+            'dense_hamming_weight': args.dense_hamming_weight,
+            'sparse_hamming_weight': args.sparse_hamming_weight,
+            'terminal_primes': list(map(int, terminal_primes)),
+            'main_primes': list(map(int, q_primes)),
+            'auxiliary_primes': list(map(int, aux_primes)),
+            'default_encryption_level': normal_level,
+            'level_config': level_config,
+            'additional_base': [args.additional_main_base,
+                                args.additional_terminal_base],
+        }
+        if boot:
+            data.update(num_cts_levels=cts_level, num_stc_levels=args.stc_level)
+        print(json.dumps(data, indent=2, allow_nan=False))

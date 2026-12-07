@@ -16,7 +16,8 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
       boot_param_{boot_param},
       cts_const_{cts_const},
       stc_const_{stc_const},
-      full_slot_{num_slots == context->param_.degree_ / 2} {
+      full_slot_{num_slots == context->param_.degree_ / 2},
+      pack_real_imag_{!full_slot_ && !boot_param.stc_first_} {
   AssertTrue(num_slots >= 256,
              "Currently only high number of slots are supported");
   AssertTrue(IsPowOfTwo(num_slots), "Number of slots must be a power of 2");
@@ -27,9 +28,17 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
 }
 
 template <typename word>
-std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
+std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag,
+                                                    bool is_stc) const {
   AssertTrue(IsPowOfTwo(num_diag) || IsPowOfTwo(num_diag + 1),
              "Invalid number of diagonals for EvalSpecialFFT");
+  // Use wider baby steps for the full-slot 5+5+5 StC-first split.
+  if (is_stc && sizeof(word) == 4 && boot_param_.stc_first_ && full_slot_ &&
+      num_slots_ == (1 << 15) && boot_param_.num_stc_levels_ == 3) {
+    constexpr int bs = 32;
+    return {bs, DivCeil(num_diag, bs)};
+  }
+
   // this is somewhat heuristic
   int bs, gs;
   if (num_diag <= 4) {
@@ -39,10 +48,12 @@ std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
   switch (num_diag) {
     case 7:
     case 8:
-    case 15:
-      // consider using bs = 5;
-    case 16:
       bs = 4;
+      break;
+    case 15:
+    case 16:
+      // Stay within the fused BS tile while halving giant-step key switches.
+      bs = 8;
       break;
     case 31:
     case 32:
@@ -208,9 +219,8 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
       phase_matrix = StripedMatrix::Mult(plain_ifft_stages_[j], phase_matrix);
     }
 
-    // Decomposing into Wx and -iWx part for later decomposition of real and
-    // imag part for non-full-slot cases
-    if (i == num_cts_phases - 1 && !full_slot_) {
+    // Place Wx and -iWx in separate slot ranges for packing before EvalMod.
+    if (i == num_cts_phases - 1 && pack_real_imag_) {
       StripedMatrix extended(num_slots_ * 2, num_slots_ * 2);
       for (auto &[i, diag] : phase_matrix) {
         int dst_idx = i;
@@ -227,7 +237,7 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == num_cts_phases - 1) num_eff_diag += 1;
-    auto [bs, gs] = BSGSSplit(num_eff_diag);
+    auto [bs, gs] = BSGSSplit(num_eff_diag, /*is_stc=*/false);
 
     // std::cout << "CtS phase " << i << ": bs = " << bs << ", gs = " << gs
     //          << std::endl;
@@ -246,9 +256,12 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
     // std::cout << "Pre rotation: " << pre_rotation << std::endl;
     // std::cout << "Additional pt rot: " << additional_pt_rot << std::endl;
 
+    const bool compress_plaintexts =
+        cts_stages_cumul > 0 && (!pack_real_imag_ || i != num_cts_phases - 1);
     cts_phases_.emplace_back(context, phase_matrix, cts_level - i,
                              context->param_.GetRescalePrimeProd(cts_level - i),
-                             bs, gs, pre_rotation, additional_pt_rot);
+                             bs, gs, pre_rotation, additional_pt_rot,
+                             compress_plaintexts);
     cts_stages_cumul += num_stages;
   }
 
@@ -266,7 +279,7 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
       phase_matrix = StripedMatrix::Mult(plain_fft_stages_[j], phase_matrix);
     }
 
-    if (i == 0 && !full_slot_) {
+    if (i == 0 && pack_real_imag_) {
       StripedMatrix extended(num_slots_ * 2, num_slots_ * 2);
       for (auto &[i, diag] : phase_matrix) {
         int dst_idx = i;
@@ -283,7 +296,7 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == 0) num_eff_diag += 1;
-    auto [bs, gs] = BSGSSplit(num_eff_diag);
+    auto [bs, gs] = BSGSSplit(num_eff_diag, /*is_stc=*/true);
 
     // std::cout << "StC phase " << i << ": bs = " << bs << ", gs = " << gs
     //          << std::endl;
@@ -305,8 +318,11 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     // double stc_scale = context->param_.GetScale(stc_level - i);
     double stc_scale = context->param_.GetRescalePrimeProd(stc_level - i);
+    const bool compress_plaintexts =
+        stc_stages_left > 0 && (!pack_real_imag_ || i != 0);
     stc_phases_.emplace_back(context, phase_matrix, stc_level - i, stc_scale,
-                             bs, gs, pre_rotation, additional_pt_rot);
+                             bs, gs, pre_rotation, additional_pt_rot,
+                             compress_plaintexts);
     stc_stages_cumul += num_stages;
   }
 }
@@ -320,7 +336,7 @@ void EvalSpecialFFT<word>::AddRequiredRotations(EvkRequest &req,
   for (const auto &stc_phase : stc_phases_) {
     stc_phase.AddRequiredRotations(req, min_ks);
   }
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     req.AddRequest(num_slots_, boot_param_.GetEndLevel());
   }
 }
@@ -335,7 +351,7 @@ void EvalSpecialFFT<word>::EvaluateCtS(ConstContextPtr<word> context, Ct &res,
   for (int i = 1; i < num_cts_phases; i++) {
     cts_phases_.at(i).Evaluate(context, res, res, evk_map, min_ks);
   }
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     res.SetNumSlots(num_slots_ * 2);
   }
 }
@@ -352,7 +368,7 @@ void EvalSpecialFFT<word>::EvaluateStC(ConstContextPtr<word> context, Ct &res,
   }
 
   Ct tmp;
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     res.SetNumSlots(num_slots_ * 2);
     // res += HRot(res, num_slots_)
     context->HRotAdd(res, res, res, evk_map.GetRotationKey(num_slots_),

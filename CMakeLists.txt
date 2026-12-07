@@ -1,18 +1,28 @@
 cmake_minimum_required(VERSION 3.24 FATAL_ERROR)
-project(cheddar LANGUAGES CUDA CXX)
+project(cheddar VERSION 1.1.0 LANGUAGES CXX)
+
+# Record caller and toolchain settings before CUDA chooses its own default.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+  set(cheddar_default_cuda_architectures ON)
+endif()
+enable_language(CUDA)
 
 # Using C++17 standard
 set (CMAKE_CXX_STANDARD 17)
 set (CMAKE_CUDA_STANDARD 17)
 set (CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set (CMAKE_CUDA_ARCHITECTURES 60 61 70 75 80 86 89 90)
-
-# Automatically detect the CUDA architecture
-#if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-#  message(STATUS "CMAKE_CUDA_ARCHITECTURES not defined, setting to native")
-#  set (CMAKE_CUDA_ARCHITECTURES native CACHE STRING "Auto-detect CUDA architecture")
-#endif()
+if(cheddar_default_cuda_architectures)
+  set(cheddar_cuda_architectures 60 61 70 75 80 86 89 90)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    set(cheddar_cuda_architectures 75 80 86 89 90)
+  endif()
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+    list(APPEND cheddar_cuda_architectures 120)
+  endif()
+  set(CMAKE_CUDA_ARCHITECTURES "${cheddar_cuda_architectures}"
+      CACHE STRING "CUDA architectures for Cheddar" FORCE)
+endif()
 
 # dependencies
 find_package(CUDAToolkit 11.8 REQUIRED)
@@ -31,7 +41,7 @@ message(STATUS "RMM source dir: ${rmm_SOURCE_DIR}")
 # options
 option(ENABLE_EXTENSION "Enable extension sources" ON)
 option(BUILD_UNITTEST "Build unit tests" ON)
-option(USE_GMP "Use GMP instead of libtommath" OFF)
+option(USE_GMP "Use GMP instead of libtommath" ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -42,6 +52,8 @@ set(CKKS_GPU_SOURCES
   src/core/Container.cpp
   src/core/Context.cpp
   src/core/DeviceVector.cpp
+  src/core/Execution.cpp
+  src/core/CudaGraph.cpp
   src/core/Encode.cpp
   src/core/EvkMap.cpp
   src/core/EvkRequest.cpp
@@ -81,7 +93,7 @@ add_library(cheddar SHARED ${CKKS_GPU_SOURCES})
 
 if(USE_GMP)
   find_library(GMP gmp REQUIRED)
-  set(MATH_LIB gmp)
+  set(MATH_LIB ${GMP})
   target_compile_definitions(cheddar PUBLIC USE_GMP)
 else()
   find_library(LIBTOMMATH tommath libtommath REQUIRED)

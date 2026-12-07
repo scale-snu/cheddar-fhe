@@ -17,6 +17,7 @@ constexpr bool kFuseMontgomery = true;
 constexpr bool kFuseModDownEpilogue = true;
 constexpr bool kFuseGSPAccum = true;
 constexpr bool kFuseBSKeyMult = true;
+constexpr bool kFuseBSGS = true;
 constexpr bool kExtendedOT = true;
 
 template <typename word>

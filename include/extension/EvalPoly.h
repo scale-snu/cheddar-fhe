@@ -18,8 +18,6 @@ enum class EvalPolyType {
   kNormal  // Neither odd nor even
 };
 
-constexpr double kZeroCoeffThreshold = 1e-9;
-
 /**
  * @brief A class for the evaluation of a * x * y + b * z where
  * a is a small integer, b is a real number, x, y, z are ciphertexts.
@@ -38,6 +36,7 @@ class AXYPBZ {
   bool has_a_;
   bool has_b_;
   bool has_z_;
+  bool fuse_relinearize_rescale_ = true;
 
   void AssertSameLevelAndScale(ConstContextPtr<word> context, const Ct &ct,
                                int level, double scale) const;
@@ -56,7 +55,8 @@ class AXYPBZ {
          double x_scale, int y_level, double y_scale, int z_level,
          double z_scale);
   AXYPBZ(ConstContextPtr<word> context, int a, double b, int x_level,
-         double x_scale, int y_level, double y_scale);
+         double x_scale, int y_level, double y_scale,
+         bool fuse_relinearize_rescale = true);
 
   void Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
                 const Ct &y, const Ct &z, const Evk &mult_key) const;

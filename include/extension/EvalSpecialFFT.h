@@ -28,6 +28,10 @@ class EvalSpecialFFT {
   const double cts_const_;
   const double stc_const_;
   const bool full_slot_;
+  // The StC after EvalMod recombines the packed halves.
+  // TODO: Adjust EvalMod coefficients and double-angle constants to support
+  // packing in StC-first without consuming an extra level.
+  const bool pack_real_imag_;
 
   std::vector<LinearTransform<word>> cts_phases_;
   std::vector<LinearTransform<word>> stc_phases_;
@@ -35,7 +39,7 @@ class EvalSpecialFFT {
   std::vector<StripedMatrix> plain_fft_stages_;
   std::vector<StripedMatrix> plain_ifft_stages_;
 
-  std::pair<int, int> BSGSSplit(int num_diag) const;
+  std::pair<int, int> BSGSSplit(int num_diag, bool is_stc) const;
   void PopulatePlainMatrices(ConstContextPtr<word> context);
   void PreparePlaintexts(ConstContextPtr<word> context);
 

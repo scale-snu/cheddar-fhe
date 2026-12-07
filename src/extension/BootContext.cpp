@@ -1,5 +1,6 @@
 #include "extension/BootContext.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "common/Assert.h"
@@ -30,6 +31,8 @@ ConstContextPtr<word> BootContext<word>::GetContext() const {
 template <typename word>
 std::shared_ptr<BootContext<word>> BootContext<word>::Create(
     const Parameter<word> &param, const BootParameter &boot_param) {
+  boot_param.ValidateForContext(param.log_degree_,
+                                param.default_encryption_level_);
   return std::shared_ptr<BootContext<word>>(
       new BootContext<word>(param, boot_param));
 }
@@ -39,35 +42,33 @@ BootContext<word>::BootContext(const Parameter<word> &param,
                                const BootParameter &boot_param)
     : Base(param), boot_param_{boot_param} {
   // Check if param and boot_param is consistent
-  AssertTrue(
-      param.max_level_ == boot_param.max_level_ &&
-          param.default_encryption_level_ == boot_param.GetStCStartLevel(),
-      "Parameter mismatch for BootContext");
+  AssertTrue(param.max_level_ == boot_param.max_level_,
+             "Parameter mismatch for BootContext");
 
-  // At level 0, the scale is adjusted
-  // level_zero_scale --> level_zero_scale * 2^log_scaleup_
-  // which is approximately equal to q0 / message_ratio;
-  // Bootstrapping assumes message is in range (-1, 1) and
-  // scale : q0 = 1 : message_ratio
-  // to enable correct operation in the approximate eval mod 1 operation
-  // this adjustment at level 0 is for fully utilizing the available data
-  // range
-  double level_zero_scale = param.base_scale_;
-  int log_level_zero_scale = Log2Scale(level_zero_scale);
+  const double input_scale = boot_param.stc_first_
+                                 ? param.GetScale(boot_param.GetInputLevel())
+                                 : param.base_scale_;
+  const int log_input_scale = Log2Scale(input_scale);
 
   std::vector<word> q0 = param.GetPrimeVector(param.LevelToNP(-1));
   double q0_prod = 1.0;
   for (word q : q0) {
     q0_prod *= q;
   }
-  int log_q0_prod = Log2Scale(q0_prod);
-  log_scaleup_ =
-      (log_q0_prod - log_level_zero_scale) - boot_param.log_message_ratio_;
-  AssertTrue(log_scaleup_ >= 0, "Invalid level zero scaleup");
-  level_zero_scale *= (1 << log_scaleup_);
-
+  const int log_q0_prod = Log2Scale(q0_prod);
   AssertTrue(log_q0_prod <= 62, "Invalid q0_prod");
-  AssertTrue(log_level_zero_scale <= 62, "Invalid level_zero_scale");
+  AssertTrue(log_input_scale <= 62, "Invalid input scale");
+
+  const int log_message_ratio = boot_param.log_message_ratio_;
+  const int log_scaleup = log_q0_prod - log_input_scale - log_message_ratio;
+  // The lift expects a message scale near q0 / message_ratio.
+  const double scaleup =
+      boot_param.stc_first_
+          ? std::max(1., std::round(q0_prod /
+                                    std::ldexp(input_scale, log_message_ratio)))
+          : std::ldexp(1., log_scaleup);
+  AssertTrue(scaleup >= 1., "Invalid level zero scaleup");
+  const double scaled_input = input_scale * scaleup;
 
   int log_eval_mod_start_scale =
       Log2Scale(param.GetRescalePrimeProd(boot_param.GetEvalModStartLevel()));
@@ -83,12 +84,19 @@ BootContext<word>::BootContext(const Parameter<word> &param,
 
   // See the development notes for details
   cts_const_ =
-      (UINT64_C(1) << (log_eval_mod_start_scale - this->param_.log_degree_)) /
+      std::ldexp(1.0, log_eval_mod_start_scale - this->param_.log_degree_) /
       (q0_prod * actual_K);
-  stc_const_ = (q0_prod * param.GetScale(boot_param.GetEndLevel())) /
-               (eval_mod_end_scale * level_zero_scale);
+  const double output_scale = param.GetScale(boot_param.GetEndLevel());
+  if (boot_param.stc_first_) {
+    // StC supplies the fractional part of the normalization before the lift.
+    stc_const_ = q0_prod / std::ldexp(scaled_input, log_message_ratio);
+    eval_mod_gain_ =
+        std::ldexp(output_scale, log_message_ratio) / eval_mod_end_scale;
+  } else {
+    stc_const_ = (q0_prod * output_scale) / (eval_mod_end_scale * scaled_input);
+  }
 
-  this->encoder_.EncodeConstant(scaleup_const_, -1, 1.0, (1 << log_scaleup_));
+  this->encoder_.EncodeConstant(scaleup_const_, -1, 1.0, scaleup);
 
   // Populating mod_max_intt_const_;
 
@@ -152,13 +160,16 @@ void BootContext<word>::PrepareEvalMod() {
     Warn("EvalMod already prepared");
     return;
   }
-  eval_mod_ = std::make_unique<EvalMod<word>>(GetContext(), boot_param_);
+  eval_mod_ = std::make_unique<EvalMod<word>>(GetContext(), boot_param_,
+                                              eval_mod_gain_);
 }
 
 template <typename word>
 void BootContext<word>::PrepareEvalSpecialFFT(int num_slots,
                                               BootVariant variant) {
   AssertTrue(IsPowOfTwo(num_slots), "Only power-of-two slots are supported");
+  AssertTrue(!boot_param_.stc_first_ || variant == BootVariant::kNormal,
+             "StC-first bootstrapping requires the normal variant");
   // TODO: Implement PrepareBootConversionMatrices
   eval_fft_.try_emplace(num_slots, GetContext(), boot_param_, num_slots,
                         GetCtSConst(), GetStCConst(variant));
@@ -302,21 +313,37 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
   int half_degree = this->param_.degree_ / 2;
   int input_num_slots = input.GetNumSlots();
   int num_slots = GetBootEnabledNumSlots(input_num_slots);
-  bool full_slot = (num_slots == half_degree);
+  const bool stc_first = boot_param_.stc_first_;
+  const bool separate_real_imag = stc_first || num_slots == half_degree;
   AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
 
   Ct main_ct;
   int input_level = this->param_.NPToLevel(input.GetNP());
-  if (input_level > 0) {
-    this->LevelDown(main_ct, input, 0);
+  const int first_level = boot_param_.GetInputLevel();
+  AssertTrue(!stc_first || input_level >= first_level,
+             "Boot: insufficient input levels for StC");
+  if (input_level > first_level) {
+    this->LevelDown(main_ct, input, first_level);
     Boot(res, main_ct, evk_map, min_ks);
     return;
   }
 
-  // 0. Scale up
+  const Ct *working_ct = &input;
+  if (stc_first) {
+    this->AssertSameScale(input, this->param_.GetScale(first_level));
+    if (input_num_slots != num_slots) {
+      this->Copy(main_ct, input);
+      main_ct.SetNumSlots(num_slots);
+      working_ct = &main_ct;
+    }
+    SlotToCoeff(main_ct, num_slots, *working_ct, evk_map, min_ks);
+    working_ct = &main_ct;
+  }
+
+  // Scale up on the base modulus.
   NPInfo min_np = this->param_.LevelToNP(-1);
-  AssertTrue(min_np.IsSubsetOf(input.GetNP()), "Boot: Invalid input NP");
-  this->MultUnsafe(main_ct, input, scaleup_const_, -1);
+  AssertTrue(min_np.IsSubsetOf(working_ct->GetNP()), "Boot: Invalid input NP");
+  this->MultUnsafe(main_ct, *working_ct, scaleup_const_, -1);
 
   // 1. ModUpToMax with optional DtS/StD key-switch + Trace
   ModUpToMax(main_ct, main_ct, evk_map);
@@ -331,7 +358,7 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
 
   // 3. Extract real/imag part and perform EvalMod
   main_ct.SetScale(eval_mod_->start_scale_);
-  if (full_slot) {
+  if (separate_real_imag) {
     Ct ct_conj;
     this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
     // Perform eval mod on real and imag part separately
@@ -348,8 +375,7 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
     EvaluateMod(res, res, evk_map.GetMultiplicationKey());
   }
 
-  // 4. Finally, perform StC
-  SlotToCoeff(res, num_slots, res, evk_map, min_ks);
+  if (!stc_first) SlotToCoeff(res, num_slots, res, evk_map, min_ks);
 
   if (boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving) {
     // res += HConJ(res)

@@ -8,10 +8,13 @@ using json = nlohmann::json;
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <utility>
 
 #include "UserInterface.h"
 
@@ -198,19 +201,53 @@ class Testbed : public testing::TestWithParam<const char *> {
 
     if (enable_boot) {
       std::cout << "Bootstrapping enabled" << std::endl;
-      Check(json_data.contains("num_cts_levels"),
-            "Missing num_cts_levels in JSON file");
-      Check(json_data["num_cts_levels"].is_number_integer(),
-            "num_cts_levels should be an integer");
-      int num_cts_levels = json_data["num_cts_levels"];
-      Check(json_data.contains("num_stc_levels"),
-            "Missing num_stc_levels in JSON file");
-      Check(json_data["num_stc_levels"].is_number_integer(),
-            "num_stc_levels should be an integer");
-      int num_stc_levels = json_data["num_stc_levels"];
+      for (const char *name :
+           {"num_cts_levels", "num_stc_levels", "mod_coefficients"}) {
+        Check(json_data.contains(name),
+              std::string("Missing boot field: ") + name);
+      }
+      for (const char *name :
+           {"subring_log_degree", "subring_hamming_weight",
+            "intermediate_modraise", "intermediate_num_aux",
+            "intermediate_rescale_aux", "evalmod_log_scale"}) {
+        Check(!json_data.contains(name),
+              std::string("Unsupported boot field: ") + name);
+      }
+      const auto read_int = [&](const char *name, int fallback) {
+        auto it = json_data.find(name);
+        if (it == json_data.end()) return fallback;
+        Check(it->is_number_integer(),
+              std::string(name) + " must be an integer");
+        const auto low = std::numeric_limits<int>::min();
+        const auto high = std::numeric_limits<int>::max();
+        if (it->is_number_unsigned()) {
+          Check(it->get<uint64_t>() <= static_cast<uint64_t>(high),
+                std::string(name) + " is outside the int range");
+        } else {
+          const auto value = it->get<int64_t>();
+          Check(value >= low && value <= high,
+                std::string(name) + " is outside the int range");
+        }
+        return it->get<int>();
+      };
+      const auto &values = json_data.at("mod_coefficients");
+      Check(values.is_array(), "mod_coefficients must be an array");
+      std::vector<double> coefficients;
+      coefficients.reserve(values.size());
+      for (const auto &value : values) {
+        Check(value.is_number(), "mod_coefficients must contain numbers");
+        coefficients.push_back(value.get<double>());
+      }
+      const auto stc_first = json_data.find("stc_first");
+      Check(stc_first == json_data.end() || stc_first->is_boolean(),
+            "stc_first must be a boolean");
       context_ = BootContext<word>::Create(
           *param_,
-          BootParameter(param_->max_level_, num_cts_levels, num_stc_levels));
+          BootParameter(
+              param_->max_level_, read_int("num_cts_levels", 0),
+              read_int("num_stc_levels", 0), std::move(coefficients),
+              read_int("log_message_ratio", 5), read_int("num_double_angle", 3),
+              read_int("initial_K", 2), json_data.value("stc_first", false)));
     } else {
       context_ = Context<word>::Create(*param_);
     }

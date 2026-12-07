@@ -61,10 +61,13 @@ class NTTHandler {
             bool montgomery_conversion = true) const;
 
   // dst = INTT(src) * src_const
+  // Optional [prime_start, prime_end) slices Q limbs for independent ModUp
+  // digits; views still describe the full buffers. -1 means all limbs.
   void INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
                         const DvConstView<word> &src,
                         const DvConstView<word> &src_const,
-                        bool normalize = false) const;
+                        bool normalize = false, int prime_start = 0,
+                        int prime_end = -1) const;
 
   // special variants for ModUp and ModDown/Rescale/ModDownAndRescale
 

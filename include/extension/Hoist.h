@@ -41,34 +41,47 @@ class HoistHandler {
   std::set<int> bs_indices_;
   std::vector<int> gs_indices_;
 
-  static constexpr int kernel_block_dim_ = 256;
   static inline bool cm_populated_ = false;
 
-  constexpr static int max_log_beta_ = 4;
-  constexpr static int max_log_bs_ = 7;
+  static constexpr int max_fused_bs_ = 128;
 
-  std::map<int, std::map<int, Pt>> hoist_pt_map_;
+  struct HoistPt {
+    Dv mx;
+    int num_slots;
+  };
+
+  NPInfo pt_np_;
+  int plaintext_log_stride_ = 0;
+  std::map<int, std::map<int, HoistPt>> hoist_pt_map_;
 
   // initialization-related methods
-  void ExtractBSIndices(const PlainHoistMap &hoist_map);
+  void ExtractRotationIndices(const PlainHoistMap &hoist_map);
   void CompilePlaintexts(ConstContextPtr<word> context,
                          const PlainHoistMap &hoist_map);
+  void CompressPlaintexts(int log_degree);
   std::pair<int, int> CheckStrideMinKS() const;
 
   // optimization-related methods
+  bool CanFuseBSGS(const Parameter<word> &param, const NPInfo &input_np) const;
+  void EvaluateFusedBSGS(ConstContextPtr<word> context, Ct &res,
+                         const Ct &input, const EvkMap<word> &evk_map) const;
+
   void GSFusedPAccum(ConstContextPtr<word> context, std::map<int, Ct> &results,
                      const std::vector<int> &gs_indices,
                      const std::map<int, Ct> &bs) const;
   void BSFusedKeyMult(ConstContextPtr<word> context, std::map<int, Ct> &res,
-                      std::vector<Dv> &a_modup, const Ct &a_orig,
-                      const EvkMap<word> &keys, std::vector<int> &rotations,
+                      const std::vector<Dv> &a_modup, const Ct &a_orig,
+                      const EvkMap<word> &keys,
+                      const std::vector<int> &rotations,
                       const Dv &input_bx_pseudo_modup) const;
 
   // evaluation-related methods
   void EvaluateSingleAccum(ConstContextPtr<word> context, Ct &res,
                            const std::map<int, Ct> &bs,
-                           const std::map<int, Pt> &pt_map,
+                           const std::map<int, HoistPt> &pt_map,
                            bool inplace = false) const;
+  void MultPlaintext(ConstContextPtr<word> context, Ct &res, const Ct &input,
+                     const HoistPt &pt) const;
   void EvaluateFinalModDown(ConstContextPtr<word> context, Ct &res,
                             Ct &final_accum, int input_num_slots,
                             double input_scale) const;
@@ -85,7 +98,8 @@ class HoistHandler {
 
  public:
   HoistHandler(ConstContextPtr<word> context, const PlainHoistMap &hoist_map,
-               int pt_level, double pt_scale, bool suppress_bs_swap = false);
+               int pt_level, double pt_scale, bool suppress_bs_swap = false,
+               bool compress_plaintexts = false);
 
   HoistHandler(const HoistHandler &) = delete;
   HoistHandler &operator=(const HoistHandler &) = delete;

@@ -1,4 +1,8 @@
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <vector>
 
 #include "common/Assert.h"
 #include "common/Basic.cuh"
@@ -8,169 +12,38 @@
 #include "common/PrimeUtils.h"
 #include "core/ModSwitch.h"
 
-// kernel constants
-#define kUnrollNumber 4
-#define kLimbBatching 3
-#define kNumThreadsPerBlock 256
+#include "ModSwitchKernels.cuh"
 
-#define kNumThreadsX 64
-#define kNumThreadsY 4
-
-#define kMaxNumAccum 4
 namespace cheddar {
-namespace kernel {
+namespace detail {
 
-template <typename word>
-__global__ void ModSwitchMatrixMult(word *dst, const word *primes,
-                                    const make_signed_t<word> *inv_primes,
-                                    const int src_len, const int dst_len,
-                                    const int skip_start, const int skip_end,
-                                    const make_signed_t<word> *src,
-                                    const make_signed_t<word> *bconv_table) {
-  // Load bconv_table into shared memory
-  using signed_word = make_signed_t<word>;
-  using signed_d_word = make_signed_double_word_t<word>;
-
-  extern __shared__ char __smem[];
-  int log_degree = cm_log_degree();
-
-  // For mod_prime q, we prepare bconv_table in range
-  // [- (q - 1) / 2, (q - 1) / 2] -- normalized
-  // The src values are in range [0, 2^31), but we can normalize
-  // them to (-2^30, 2^30) range
-  // Therefore the multiplication result is in range
-  // (- (q - 1) * 2^29, (q - 1) * 2^29)
-  // We can do lazy reduction here.
-  // After accumulating 8 results,
-  // which will be in range (- (q - 1) * 2^32, (q - 1) * 2^32) < (-2^63, 2^63)
-  // We then reduce this range to (-q * 2^31, q * 2^31) by
-  // adding or subtracting q * 2^32
-  // Then, we can again accumulate 4 results, and repeat the process
-
-  signed_word *bconv_vector = reinterpret_cast<signed_word *>(__smem);
-  int bconv_vector_size = src_len * (kLimbBatching * kNumThreadsY);
-
-  signed_word *poly_frag = bconv_vector + bconv_vector_size;
-
-  // Loading bconv table into shared memory
-  int thread_idx_flattened = threadIdx.x + threadIdx.y * kNumThreadsX;
-  int block_offset = blockIdx.y * bconv_vector_size;
-  int bconv_table_size = src_len * dst_len;
-  for (int i = thread_idx_flattened; i < bconv_vector_size;
-       i += (kNumThreadsX * kNumThreadsY)) {
-    int bconv_table_index = i + block_offset;
-    if (bconv_table_index < bconv_table_size) {
-      bconv_vector[i] = bconv_table[bconv_table_index];
+// Each source residue x[j] is centered in [-Q[j]/2, Q[j]/2]. Use the
+// actual centered double-Montgomery table, not its unscaled CRT counterpart.
+// B[i] = sum_j floor(Q[j]/2) * abs(table[i][j]) bounds every prefix too.
+// Require B[i] <= INT64_MAX and B[i] < 3/2 * P[i]*2^32. A single final
+// correction then establishes [-P[i]*2^31, P[i]*2^31) for Montgomery reduction.
+bool CanSkipBConvReduction(const std::vector<uint32_t> &src_primes,
+                           const std::vector<uint32_t> &dst_primes,
+                           const int32_t *table) {
+  for (size_t i = 0; i < dst_primes.size(); ++i) {
+    const uint64_t period = static_cast<uint64_t>(dst_primes[i]) << 32;
+    const uint64_t limit = std::min(
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+        period + (period >> 1) - 1);
+    uint64_t bound = 0;
+    for (size_t j = 0; j < src_primes.size(); ++j) {
+      const int64_t coefficient = table[i * src_primes.size() + j];
+      const uint64_t magnitude = coefficient < 0 ? -coefficient : coefficient;
+      const uint64_t term = magnitude * (src_primes[j] >> 1);
+      // Check before adding: the setup calculation itself cannot overflow.
+      if (term > limit - bound) return false;
+      bound += term;
     }
   }
-  // __syncthreads();
-
-  // Precomputation of offset for src & bconv_vector
-  int degree_index =
-      blockIdx.x * (kNumThreadsX * kUnrollNumber) + threadIdx.x * kUnrollNumber;
-  src += degree_index;
-  bconv_vector += src_len * threadIdx.y * kLimbBatching;
-  poly_frag += threadIdx.x * kUnrollNumber;
-
-  // Actual accumulation
-  // Each thread is in charge of computing kLimbBatching x kUnrollNumber
-  // submatrix of dst
-  signed_d_word accum[kLimbBatching][kUnrollNumber] = {0};
-  signed_word reg_bconv[kLimbBatching];
-  signed_word reg_poly[kUnrollNumber];
-  int dst_y_position =
-      blockIdx.y * (kLimbBatching * kNumThreadsY) + threadIdx.y * kLimbBatching;
-
-  word reg_primes[kLimbBatching];
-  signed_word reg_inv_primes[kLimbBatching];
-  for (int i = 0; i < kLimbBatching; i++) {
-    int prime_index = dst_y_position + i;
-    if (prime_index >= dst_len) break;
-
-    if (prime_index >= skip_start) {
-      prime_index += (skip_end - skip_start);
-    }
-    reg_primes[i] = basic::StreamingLoadConst(primes + prime_index);
-    reg_inv_primes[i] = basic::StreamingLoadConst(inv_primes + prime_index);
-  }
-
-  int num_accumulated = 0;
-  for (int i = 0; i < src_len; i += kMaxNumAccum) {
-    // 1. Load (kNumThreadsX * kUnrollNumber) x kMaxNumAccum chunk from memory
-    // and store it in shared memory (poly_frag)
-    if (i > 0)
-      __syncthreads();  // works like a lock_acquire (we don't need to lock
-                        // until reading __smem)
-#pragma unroll
-    for (int j = 0; j < (kMaxNumAccum / kNumThreadsY); j++) {
-      int y_pos = j * kNumThreadsY + threadIdx.y;
-      if (i + y_pos >= src_len) break;
-      basic::VectorizedMove<signed_word, kUnrollNumber>(
-          poly_frag + y_pos * (kNumThreadsX * kUnrollNumber),
-          src + (y_pos << log_degree));
-    }
-    __syncthreads();  // works like a lock_release
-
-    // 2. Perform actual matrix multiplication
-    for (int j = 0; j < kMaxNumAccum; j++) {
-      if (i + j >= src_len) break;
-
-      basic::VectorizedMove<signed_word, kUnrollNumber>(
-          reg_poly, poly_frag + j * (kUnrollNumber * kNumThreadsX));
-      for (int k = 0; k < kLimbBatching; k++) {
-        if (dst_y_position + k > dst_len) break;  // out of bounds
-        signed_word bconv_const = bconv_vector[src_len * k];
-#pragma unroll
-        for (int l = 0; l < kUnrollNumber; l++) {
-          accum[k][l] += basic::detail::__mult_wide(reg_poly[l], bconv_const);
-        }
-      }
-      // BConv vector offset: i * kMaxNumAccum + j
-      bconv_vector += 1;
-      num_accumulated += 1;
-    }
-
-    // 3. Normalize temporary result if necessary
-    if constexpr (std::is_same_v<word, uint32_t>) {
-      if (num_accumulated >= kMaxNumAccum) {
-        for (int k = 0; k < kLimbBatching; k++) {
-          if (dst_y_position + k >= dst_len) break;  // out of bound
-          signed_d_word prime_th = reg_primes[k];
-          prime_th <<= (sizeof(word) * 8);
-          signed_d_word prime_th_half = prime_th >> 1;
-#pragma unroll
-          for (int l = 0; l < kUnrollNumber; l++) {
-            if (accum[k][l] < 0) accum[k][l] += prime_th;
-            if (accum[k][l] >= prime_th_half) accum[k][l] -= prime_th;
-          }
-        }
-        num_accumulated -= kMaxNumAccum;
-      }
-    }
-
-    // src offset: i * kMaxNumAccum * degree
-    src += (kMaxNumAccum << log_degree);
-  }
-
-  for (int k = 0; k < kLimbBatching; k++) {
-    int prime_index = dst_y_position + k;
-    if (dst_y_position + k >= dst_len) break;  // out of bound
-    if (prime_index >= skip_start) {
-      prime_index += (skip_end - skip_start);
-    }
-    word prime = reg_primes[k];
-    signed_word inv_prime = reg_inv_primes[k];
-    word res_tmp[kUnrollNumber];
-#pragma unroll
-    for (int l = 0; l < kUnrollNumber; l++) {
-      res_tmp[l] = basic::ReduceMontgomery(accum[k][l], prime, inv_prime);
-    }
-    basic::VectorizedMove<word, kUnrollNumber>(
-        dst + (prime_index << log_degree) + degree_index, res_tmp);
-  }
+  return true;
 }
 
-}  // namespace kernel
+}  // namespace detail
 
 template <typename word>
 ModSwitchHandler<word>::ModSwitchHandler(
@@ -186,12 +59,6 @@ ModSwitchHandler<word>::ModSwitchHandler(
       param_{param},
       elem_handler_{elem_handler},
       ntt_handler_{ntt_handler} {
-  static_assert(kMaxNumAccum % kNumThreadsY == 0,
-                "kMaxNumAccum must be divisible by kNumThreadsY");
-  static_assert(
-      kNumThreadsPerBlock == kNumThreadsX * kNumThreadsY,
-      "kNumThreadsPerBlock must be equal to kNumThreadsX * kNumThreadsY");
-
   if (!cm_populated_) {
     PopulateConstantMemory(param_);
     cm_populated_ = true;
@@ -209,6 +76,7 @@ ModSwitchHandler<word>::ModSwitchHandler(
   // mod up constants
   mod_up1_.resize(num_q_primes);
   mod_up2_.resize(beta_);
+  mod_up_skip_reduction_.resize(beta_, false);
   for (int i = 0; i < beta_; i++) {
     // absolute index
     int src_start = i * num_aux_;
@@ -227,11 +95,11 @@ ModSwitchHandler<word>::ModSwitchHandler(
                       level_primes.end());
 
     DeviceVector<word> mod_up1_tmp;
-    PopulateModSwitchConstants(mod_up1_tmp, mod_up2_[i], src_primes, dst_primes,
-                               0, 0);
+    mod_up_skip_reduction_[i] = PopulateModSwitchConstants(
+        mod_up1_tmp, mod_up2_[i], src_primes, dst_primes, 0, 0);
     cudaMemcpyAsync(mod_up1_.data() + src_start, mod_up1_tmp.data(),
                     mod_up1_tmp.size() * sizeof(word), cudaMemcpyDeviceToDevice,
-                    cudaStreamLegacy);
+                    gpu::stream());
   }
 
   std::vector<word> q_primes(level_primes.begin(),
@@ -240,7 +108,8 @@ ModSwitchHandler<word>::ModSwitchHandler(
                              level_primes.end());
 
   // ModDown constants
-  PopulateModSwitchConstants(mod_down1_, mod_down2_, p_primes, q_primes, 0, 0);
+  mod_down_skip_reduction_ = PopulateModSwitchConstants(
+      mod_down1_, mod_down2_, p_primes, q_primes, 0, 0);
   DeviceVector<word> dummy;
   PopulateModDownEpilogueConstants(inv_prime_prod_, dummy, p_primes, q_primes,
                                    0, 0);
@@ -288,15 +157,15 @@ ModSwitchHandler<word>::ModSwitchHandler(
   } else {
     Fail("Invalid rescale amount");
   }
-  PopulateModSwitchConstants(rescale1_, rescale2_, rescale_src_primes,
-                             rescale_dst_primes, rescale_restore_start_,
-                             rescale_restore_end_);
+  rescale_skip_reduction_ = PopulateModSwitchConstants(
+      rescale1_, rescale2_, rescale_src_primes, rescale_dst_primes,
+      rescale_restore_start_, rescale_restore_end_);
   PopulateModDownEpilogueConstants(
       rescale_inv_prime_prod_, rescale_padding_, rescale_src_primes,
       rescale_dst_primes, rescale_restore_start_, rescale_restore_end_);
-  PopulateModSwitchConstants(mod_down_rescale1_, mod_down_rescale2_,
-                             mod_down_rescale_src_primes, rescale_dst_primes,
-                             rescale_restore_start_, rescale_restore_end_);
+  mod_down_rescale_skip_reduction_ = PopulateModSwitchConstants(
+      mod_down_rescale1_, mod_down_rescale2_, mod_down_rescale_src_primes,
+      rescale_dst_primes, rescale_restore_start_, rescale_restore_end_);
   PopulateModDownEpilogueConstants(
       mod_down_rescale_inv_prime_prod_, mod_down_rescale_padding_,
       mod_down_rescale_src_primes, rescale_dst_primes, rescale_restore_start_,
@@ -318,7 +187,7 @@ ModSwitchHandler<word>::ModSwitchHandler(
 }
 
 template <typename word>
-void ModSwitchHandler<word>::PopulateModSwitchConstants(
+bool ModSwitchHandler<word>::PopulateModSwitchConstants(
     DeviceVector<word> &const1, DeviceVector<make_signed_t<word>> &const2,
     const std::vector<word> &src_primes, const std::vector<word> &dst_primes,
     int restore_start, int restore_end) {
@@ -367,6 +236,11 @@ void ModSwitchHandler<word>::PopulateModSwitchConstants(
 
   CopyHostToDevice(const1, mod_switch1);
   CopyHostToDevice(const2, mod_switch2);
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    return detail::CanSkipBConvReduction(src_primes, dst_primes,
+                                         mod_switch2.data());
+  }
+  return true;  // Existing 64-bit path: 128-bit accumulation, no reduction.
 }
 
 template <typename word>
@@ -438,74 +312,45 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
   AssertTrue(src.AuxSize() == 0, "ModUp src aux size mismatch");
   AssertTrue(static_cast<int>(dst.size()) == beta_, "ModUp dst size mismatch");
 
-  // Do NTT
+  // One independent INTT -> BConv -> NTT chain per digit. Original NTT
+  // residues are copied directly; only converted residues need a forward NTT.
   DeviceVector<word> src_intt(num_q_primes * degree);
-  DvView<word> src_intt_view = src_intt.View(0, 0);
-  ntt_handler_.INTTAndMultConst(src_intt_view, np, src,
-                                mod_up1_.ConstView(0, 0), true);
+  const int padded_num_q_primes = num_q_primes + prime_offset;
+  NPInfo output_np = np;
+  output_np.num_aux_ = num_aux_;
+  const word *primes = param_.GetPrimesPtr(output_np);
+  const signed_word *inv_primes = param_.GetInvPrimesPtr(output_np);
 
-  int padded_num_q_primes = num_q_primes + prime_offset;
-  // Do some checks and copy some values from src to dst
-  for (int i = 0; i < beta_; i++) {
-    // absolute index
+  gpu::parallel_for(beta_, [&](int i) {
     int prime_index_start = i * num_aux_;
     int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
-    if (prime_index_end <= prime_offset) continue;
-
-    // relative index
+    if (prime_index_end <= prime_offset) return;
     prime_index_start = Max(prime_index_start - prime_offset, 0);
-    prime_index_end = prime_index_end - prime_offset;
-    int src_len = prime_index_end - prime_index_start;
+    prime_index_end -= prime_offset;
+    const int src_len = prime_index_end - prime_index_start;
+    const int dst_len = num_q_primes - src_len + num_aux_;
     DvView<word> &dst_i = dst.at(i);
-
     AssertTrue(dst_i.AuxSize() == num_aux_ * degree,
                "ModUp dst aux size mismatch");
     AssertTrue(dst_i.QSize() == num_q_primes * degree,
                "ModUp dst q size mismatch");
 
-    // Copy values from src to dst (asynchronously)
+    auto view = src_intt.View();
+    ntt_handler_.INTTAndMultConst(view, np, src, mod_up1_.ConstView(), true,
+                                 prime_index_start, prime_index_end);
     cudaMemcpyAsync(dst_i.data() + prime_index_start * degree,
                     src.data() + prime_index_start * degree,
                     src_len * degree * sizeof(word), cudaMemcpyDeviceToDevice,
-                    cudaStreamLegacy);
-  }
-
-  np.num_aux_ = num_aux_;
-  const word *primes = param_.GetPrimesPtr(np);
-  const signed_word *inv_primes = param_.GetInvPrimesPtr(np);
-
-  for (int i = 0; i < beta_; i++) {
-    // absolute index
-    int prime_index_start = i * num_aux_;
-    int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
-    if (prime_index_end <= prime_offset) continue;
-
-    // relative index
-    prime_index_start = Max(prime_index_start - prime_offset, 0);
-    prime_index_end = prime_index_end - prime_offset;
-    int src_len = prime_index_end - prime_index_start;
-    int dst_len = num_q_primes - src_len + num_aux_;
-    DvView<word> &dst_i = dst.at(i);
-
-    dim3 grid_dim(degree / kUnrollNumber / kNumThreadsX,
-                  DivCeil(dst_len, kLimbBatching * kNumThreadsY));
-    dim3 block_dim(kNumThreadsX, kNumThreadsY);
-    // smem_size for bconv_table
-    int smem_size =
-        src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word);
-    // extra for src
-    smem_size +=
-        kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
-
-    const signed_word *src_ptr = reinterpret_cast<const signed_word *>(
+                    gpu::stream());
+    const auto *src_ptr = reinterpret_cast<const signed_word *>(
         src_intt.data() + prime_index_start * degree);
-
-    kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size>>>(
-        dst_i.data(), primes, inv_primes, src_len, dst_len, prime_index_start,
-        prime_index_end, src_ptr, mod_up2_.at(i).data());
-    ntt_handler_.NTTForModUp(dst_i, np, prime_index_start, prime_index_end,
-                             dst_i);
-  }
+    kernel::LaunchModSwitchMatrixMult<word>(
+        dst_i.data(), primes, inv_primes, degree, src_len, dst_len,
+        prime_index_start, prime_index_end, src_ptr, mod_up2_.at(i).data(),
+        mod_up_skip_reduction_.at(i));
+    ntt_handler_.NTTForModUp(dst_i, output_np, prime_index_start,
+                             prime_index_end, dst_i);
+  });
 }
 
 template <typename word>
@@ -617,20 +462,13 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
            : (type == ModDownType::Rescale ? rescale2_.data()
                                            : mod_down_rescale2_.data()));
 
-  // Do matrix multiplication
-  dim3 grid_dim(degree / kUnrollNumber / kNumThreadsX,
-                DivCeil(dst_len, kLimbBatching * kNumThreadsY));
-  dim3 block_dim(kNumThreadsX, kNumThreadsY);
-  // smem_size for bconv_table
-  int smem_size =
-      src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word);
-  // extra for src
-  smem_size +=
-      kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
-
-  kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size>>>(
-      dst.data(), primes, inv_primes, src_len, dst_len, 0, 0, src_ptr,
-      bconv_table);
+  const bool skip_reduction =
+      type == ModDownType::ModDown ? mod_down_skip_reduction_
+      : type == ModDownType::Rescale ? rescale_skip_reduction_
+                                    : mod_down_rescale_skip_reduction_;
+  kernel::LaunchModSwitchMatrixMult<word>(
+      dst.data(), primes, inv_primes, degree, src_len, dst_len, 0, 0, src_ptr,
+      bconv_table, skip_reduction);
 
   // Prepare the constants for ModDownEpilogue
   int pad_start = 0;

@@ -8,15 +8,9 @@ namespace {
 using namespace cheddar;
 
 template <typename T>
-void RemoveZero(std::vector<T> &coefficients) {
-  while (!coefficients.empty() &&
-         Abs(coefficients.back()) < kZeroCoeffThreshold) {
+void TrimTrailingZeros(std::vector<T> &coefficients) {
+  while (!coefficients.empty() && coefficients.back() == 0) {
     coefficients.pop_back();
-  }
-  for (auto &c : coefficients) {
-    if (Abs(c) < kZeroCoeffThreshold) {
-      c = 0;
-    }
   }
 }
 
@@ -155,8 +149,10 @@ AXYPBZ<word>::AXYPBZ(ConstContextPtr<word> context, int a, double b,
 // a * x * y + b
 template <typename word>
 AXYPBZ<word>::AXYPBZ(ConstContextPtr<word> context, int a, double b,
-                     int x_level, double x_scale, int y_level, double y_scale)
+                     int x_level, double x_scale, int y_level, double y_scale,
+                     bool fuse_relinearize_rescale)
     : has_z_{false},
+      fuse_relinearize_rescale_{fuse_relinearize_rescale},
       x_level_{x_level},
       x_scale_{x_scale},
       y_level_{y_level},
@@ -245,7 +241,13 @@ void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
   if (has_b_) {  // b != 0.0
     context->Add(tmp1, tmp1, b_);
   }  // else, b == 0.0
-  context->RelinearizeRescale(res, tmp1, mult_key);
+
+  if (fuse_relinearize_rescale_) {
+    context->RelinearizeRescale(res, tmp1, mult_key);
+  } else {
+    context->Relinearize(tmp1, tmp1, mult_key);
+    context->Rescale(res, tmp1);
+  }
 
   res.SetScale(final_scale_);
 }
@@ -418,7 +420,7 @@ EvalPolyNode<word>::EvalPolyNode(const std::vector<double> &coefficients,
       level_consumed_for_leaf_evaluation <= level_margin) {
     // Place holder for leaf constants;
     for (int i = 0; i <= degree; i++) {
-      if (Abs(coefficients[i]) > kZeroCoeffThreshold) {
+      if (coefficients[i] != 0) {
         leaf_constants_.try_emplace(i);
       }
     }
@@ -439,8 +441,8 @@ EvalPolyNode<word>::EvalPolyNode(const std::vector<double> &coefficients,
       high_coefficients[i] *= 2;
     }
   }
-  RemoveZero(low_coefficients);
-  RemoveZero(high_coefficients);
+  TrimTrailingZeros(low_coefficients);
+  TrimTrailingZeros(high_coefficients);
   AssertFalse(high_coefficients.empty(),
               "Something went wrong during EvalPolyNode creation");
 
@@ -503,8 +505,8 @@ void EvalPolyNode<word>::Compile(ConstContextPtr<word> context,
     auto [_, split_scale] = basis_eval.GetBaseLevelAndScale(split_degree_);
     double high_scale = working_scale / split_scale;
     if (is_high_constant_) {
-      context->encoder_.EncodeConstant(high_constant_, high_scale,
-                                       working_level,
+      context->encoder_.EncodeConstant(high_constant_, working_level,
+                                       high_scale,
                                        coefficients_[split_degree_]);
     } else {
       high_->Compile(context, basis_eval, working_level, high_scale, true);
@@ -698,7 +700,7 @@ EvalPoly<word>::EvalPoly(const std::vector<double> &coefficients,
 
 template <typename word>
 EvalPolyType EvalPoly<word>::DetermineType() {
-  RemoveZero(coefficients_);
+  TrimTrailingZeros(coefficients_);
   AssertTrue(GetPolyDegree() >= 2,
              "Use EvalPoly for at least >= 2 degree poly.");
   int degree = GetPolyDegree();
@@ -750,7 +752,7 @@ void EvalPoly<word>::ConvertToChebyshevBasis() {
     SubPolynomial(old_coefficients, old_coefficients, temp);
   }
   coefficients_ = std::move(new_coefficients);
-  RemoveZero(coefficients_);
+  TrimTrailingZeros(coefficients_);
   type_ = DetermineType();
   chebyshev_ = true;
 }
@@ -766,7 +768,7 @@ void EvalPoly<word>::ConvertToNormalBasis() {
     AddPolynomial(new_coefficients, new_coefficients, temp);
   }
   coefficients_ = std::move(new_coefficients);
-  RemoveZero(coefficients_);
+  TrimTrailingZeros(coefficients_);
   type_ = DetermineType();
   chebyshev_ = false;
 }

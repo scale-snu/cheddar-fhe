@@ -65,12 +65,13 @@ DvConstView<word>::DvConstView(const DvView<word> &view)
 
 template <typename word>
 DeviceVector<word>::DeviceVector(int size /*= 0*/,
-                                 cudaStream_t stream /*= cudaStreamLegacy*/)
+                                 cudaStream_t stream /*= gpu::stream()*/)
     : Base(size, stream) {}
 
 template <typename word>
 void DeviceVector<word>::resize(int size) {
-  this->resize(size, this->stream());
+  AssertTrue(size >= 0, "DeviceVector::resize: size must be nonnegative");
+  Base::resize(size, this->stream());
 }
 
 template <typename word>
@@ -115,13 +116,17 @@ void CopyDeviceToHost(HostVector<word> &dst, const DeviceVector<word> &src) {
 
 template <typename word>
 void CopyDeviceToDevice(DeviceVector<word> &dst,
-                        const DeviceVector<word> &src) {
-  dst.resize(src.size());
-  CheckTrue(dst.stream() == src.stream(),
-            "CopyDeviceToDevice: Copying between different streams...");
-  if (src.data() == dst.data()) return;
+                        const DeviceVector<word> &src,
+                        std::optional<cudaStream_t> stream) {
+  if (dst.size() != src.size()) {
+    AssertFalse(stream.has_value(),
+                "CopyDeviceToDevice: destination size mismatch");
+    dst.resize(src.size());
+  }
+  if (dst.data() == src.data()) return;
   cudaMemcpyAsync(dst.data(), src.data(), src.size() * sizeof(word),
-                  cudaMemcpyDeviceToDevice, dst.stream());
+                  cudaMemcpyDeviceToDevice,
+                  stream.value_or(dst.stream().value()));
 }
 
 // Explicit instantiation of the template classes
@@ -184,20 +189,28 @@ template void CopyDeviceToHost(HostVector<const uint32_t *> &dst,
 template void CopyDeviceToHost(HostVector<const uint64_t *> &dst,
                                const DeviceVector<const uint64_t *> &src);
 template void CopyDeviceToDevice(DeviceVector<int32_t> &dst,
-                                 const DeviceVector<int32_t> &src);
+                                 const DeviceVector<int32_t> &src,
+                                 std::optional<cudaStream_t> stream);
 template void CopyDeviceToDevice(DeviceVector<int64_t> &dst,
-                                 const DeviceVector<int64_t> &src);
+                                 const DeviceVector<int64_t> &src,
+                                 std::optional<cudaStream_t> stream);
 template void CopyDeviceToDevice(DeviceVector<uint32_t> &dst,
-                                 const DeviceVector<uint32_t> &src);
+                                 const DeviceVector<uint32_t> &src,
+                                 std::optional<cudaStream_t> stream);
 template void CopyDeviceToDevice(DeviceVector<uint64_t> &dst,
-                                 const DeviceVector<uint64_t> &src);
+                                 const DeviceVector<uint64_t> &src,
+                                 std::optional<cudaStream_t> stream);
 template void CopyDeviceToDevice(DeviceVector<uint32_t *> &dst,
-                                 const DeviceVector<uint32_t *> &src);
+                                 const DeviceVector<uint32_t *> &src,
+                                 std::optional<cudaStream_t> stream);
 template void CopyDeviceToDevice(DeviceVector<uint64_t *> &dst,
-                                 const DeviceVector<uint64_t *> &src);
+                                 const DeviceVector<uint64_t *> &src,
+                                 std::optional<cudaStream_t> stream);
 template void CopyDeviceToDevice(DeviceVector<const uint32_t *> &dst,
-                                 const DeviceVector<const uint32_t *> &src);
+                                 const DeviceVector<const uint32_t *> &src,
+                                 std::optional<cudaStream_t> stream);
 template void CopyDeviceToDevice(DeviceVector<const uint64_t *> &dst,
-                                 const DeviceVector<const uint64_t *> &src);
+                                 const DeviceVector<const uint64_t *> &src,
+                                 std::optional<cudaStream_t> stream);
 
 }  // namespace cheddar

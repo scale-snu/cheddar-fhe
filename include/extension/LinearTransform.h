@@ -42,7 +42,8 @@ class LinearTransform {
  public:
   LinearTransform(ConstContextPtr<word> context, const StripedMatrix &matrix,
                   int pt_level, double pt_scale, int bs, int gs = 1,
-                  int pre_rotation = 0, int additional_pt_rot = 0);
+                  int pre_rotation = 0, int additional_pt_rot = 0,
+                  bool compress_plaintexts = false);
 
   bool IsUsingBSGS() const;
   int GetBS() const;
