@@ -1,7 +1,43 @@
-# Cheddar: A Swift Fully Homomorphic Encryption (FHE) GPU Library 1.0
+# Cheddar: A Swift Fully Homomorphic Encryption (FHE) GPU Library 1.1.0
 
 Cheddar is a swift C++/CUDA library for the GPU execution of fully homomorphic encryption (FHE).
 Cheddar targets the CKKS (Cheon-Kim-Kim-Song) FHE scheme.
+
+## Update summary
+
+- Adopt L2-aware parallel execution for KeySwitching, bound checks for skipping
+  intermediate basis-conversion (BConv) reductions, and optional CUDA Graph
+  replay from Theodosian. [Theodosian paper](https://arxiv.org/abs/2512.18345)
+- Use WHET's plaintext compression for bootstrapping. [WHET paper](https://arxiv.org/abs/2606.11541)
+- Extend the existing BSGS fusion by combining baby-step key multiplication
+  and automorphisms with giant-step plaintext multiplication and accumulation
+  in one kernel.
+- Add StC-first (slim) bootstrapping, following the order introduced by Chen and
+  Han. [Homomorphic Lower Digits Removal and Improved FHE Bootstrapping](https://eprint.iacr.org/2018/067)
+- Support configurable EvalMod settings and coefficients in parameter JSON,
+  including a 32-bit preset for sparse secrets with Hamming weight 64. The
+  parameter tools also estimate the probability of exceeding the EvalMod range.
+- Switch test-side key generation and encryption to a cryptographically secure
+  random number generator based on ChaCha20.
+
+See the [changelog](./CHANGELOG.md) for changes and upgrade notes.
+
+### Bootstrapping ablation
+
+RTX 5090, 32-bit, 32,768 slots, scale 2^40, and 13 usable
+levels (equals to L=19). Rows are cumulative on Cheddar.
+
+| Configuration | Latency (ms) | Saved at this step (ms) |
+| --- | ---: | ---: |
+| Cheddar (separate BS and GS kernels) | 21.05 | — |
+| + Combined BS/GS kernel | 19.37 | 1.68 |
+| + CUDA Graph replay | 17.01 | 2.36 |
+| + CUDA stream parallelism | 15.59 | 1.42 |
+| + Plaintext compression | 14.74 | 0.85 |
+| + StC-first preset | **12.21** | **2.53** |
+
+The two presets use the same prime chain. The StC-first step includes its
+EvalMod calibration and BS tuning.
 
 ## Key Features
 Cheddar focuses on maximizing GPU utilization and arithmetic efficiency:
@@ -32,8 +68,8 @@ Use at your own risk.
 
 ### Requirements
 > [!IMPORTANT]
->  * NVIDIA server/consumer GPU (Pascal or later) with at least 16GB of DRAM
->  * CUDA 11.8 or later
+>  * NVIDIA GPU with at least 16 GB of device memory
+>  * CUDA 11.8 or later. Targets must be supported by the selected toolkit.
 >  * CMake version 3.24 or greater.
 
 ### Install Dependencies (Ubuntu)
@@ -46,26 +82,26 @@ sudo apt install -y build-essential libgmp-dev
 ```
 
 > [!NOTE]
-> * `libgmp-dev` is required when `USE_GMP=ON`.
+> * GMP is enabled by default and requires `libgmp-dev` on Ubuntu.
 > * Ubuntu's default cmake package may be older than 3.24. Install a newer version manually if needed.
 
 ### Cheddar Compilation
 
-Configure and build Cheddar:
+Configure and build Cheddar from the repository root.
 ```bash
-cmake -S $PATH_TO_ROOT_DIR -B $PATH_TO_BUILD_DIR
-cmake --build $PATH_TO_BUILD_DIR -j
+cmake -S . -B build
+cmake --build build -j
 ```
-You can customize the build by passing options with -D:
+Pass `-D` options to customize the build.
 ```bash
-cmake -S $PATH_TO_ROOT_DIR -B $PATH_TO_BUILD_DIR \
+cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DUSE_GMP=ON \
   -DBUILD_UNITTEST=ON \
   -DENABLE_EXTENSION=ON
 ```
 
-Explanation of each option. The default value for each option is denoted in **bold** under the **Values** column:
+Default values are shown in **bold**.
 | CMake Option       | Values                             | Description                                                 |
 | ------------------ | ---------------------------------- | ----------------------------------------------------------- |
 | `CMAKE_BUILD_TYPE` | **Release**, Debug, RelWithDebInfo | Select the compilation build type.                          |
@@ -73,9 +109,13 @@ Explanation of each option. The default value for each option is denoted in **bo
 | `BUILD_UNITTEST`   | **ON** / OFF                       | Build unit tests                                            |
 | `ENABLE_EXTENSION` | **ON** / OFF                       | Enable extension sources                                    |
 
-The testbed loads bootstrapping parameters, including EvalMod coefficients,
-from JSON.
+The default build includes Blackwell `sm_120` with CUDA 12.8 or later.
+To build only for compute capability 12.0, configure with
+`-DCMAKE_CUDA_ARCHITECTURES=120`.
+[CUDA 12.8 release notes](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/)
 
+Bootstrapping parameter JSON files now include EvalMod settings and
+coefficients. See the [parameter generation guide](./tools/README.md).
 
 ## Contact
 

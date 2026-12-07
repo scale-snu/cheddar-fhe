@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24 FATAL_ERROR)
-project(cheddar LANGUAGES CXX)
+project(cheddar VERSION 1.1.0 LANGUAGES CXX)
 
 # Record caller and toolchain settings before CUDA chooses its own default.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
