@@ -101,8 +101,6 @@ Context<word>::Context(const Parameter<word> &param)
   }
   CopyHostToDevice(p_prod_, h_p_prod);
 
-  if (!param_.IsUsingSparseSecretEncapsulation()) return;
-
   // 3. Initialize level_down_consts_
   level_down_consts_.resize(param_.default_encryption_level_ + 1);
   for (int i = param_.default_encryption_level_; i > 0; i--) {
@@ -111,6 +109,7 @@ Context<word>::Context(const Parameter<word> &param)
   }
 
   // Extra data for SSE
+  if (!param_.IsUsingSparseSecretEncapsulation()) return;
   mod_switch_handlers_.emplace_back(param_, -1, elem_handler_, ntt_handler_);
   np = param_.LevelToNP(-1, param_.GetSSENumAux());
   primes = param_.GetPrimeVector(np);
