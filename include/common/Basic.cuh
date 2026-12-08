@@ -143,7 +143,13 @@ __inline__ __device__ int64_t __mult_montgomery_lazy<uint64_t>(
 template <typename word>
 __inline__ __host__ __device__ void AddIfNegative(make_signed_t<word>& value,
                                                 const word q) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ > 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 && CUDART_VERSION >= 12000
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const auto bits = static_cast<word>(value);
+    value = __viaddmin_u32(bits, q, bits);
+    return;
+  }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ > 900
   if constexpr (std::is_same_v<word, uint32_t>) {
     asm("{ .reg .pred p;\n\t"
         "  setp.lt.s32 p, %0, 0;\n\t"
@@ -188,6 +194,11 @@ template <typename word>
 __inline__ __host__ __device__ word Add(const word a, const word b,
                                         const word q) {
   word res = a + b;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 && CUDART_VERSION >= 12000
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    return __viaddmin_u32(res, -q, res);
+  }
+#endif
   if (res >= q) res -= q;
   return res;
 }
