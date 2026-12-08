@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include "core/Execution.h"
 
 #include "common/Basic.cuh"
@@ -65,12 +67,15 @@ struct HoistWarpTile {
   int group;
   int source_lane;
 
-  __device__ explicit HoistWarpTile(int log_lanes) {
+  __device__ explicit HoistWarpTile(bool split_warp) {
+    constexpr int log_warp_size = 5;
+    constexpr int warp_mask = (1 << log_warp_size) - 1;
+    const int log_lanes = log_warp_size - static_cast<int>(split_warp);
     const int mask = (1 << log_lanes) - 1;
     const int global_thread = blockIdx.x * blockDim.x + threadIdx.x;
     source_lane = threadIdx.x & mask;
-    index = ((global_thread >> 5) << log_lanes) + source_lane;
-    group = (threadIdx.x & 31) >> log_lanes;
+    index = ((global_thread >> log_warp_size) << log_lanes) + source_lane;
+    group = (threadIdx.x & warp_mask) >> log_lanes;
   }
 
   template <typename word>
@@ -129,8 +134,8 @@ __device__ word LoadHoistPlaintext(const word *src, int index, int log_stride) {
 template <typename word, int GSPerLane>
 __global__ void GSFusedKernel(
     const GSPointers<word> ptrs, int num_bs, int num_gs, bool accumulate,
-    const word *primes, const make_signed_t<word> *inv_primes, int log_lanes) {
-  const HoistWarpTile tile(log_lanes);
+    const word *primes, const make_signed_t<word> *inv_primes, bool split_warp) {
+  const HoistWarpTile tile(split_warp);
   const int i = tile.index;
   const int prime_index = i >> cm_log_degree();
   const word prime = basic::StreamingLoadConst(primes + prime_index);
@@ -173,14 +178,14 @@ __global__ void GSFusedKernel(
 }
 
 // Stream one BS result directly into a fixed-size GS accumulator tile.
-// The only template dimension is a hardware tile (2 or 4), not the transform's
-// BS/GS/KM sizes. All lanes participate in broadcasts, including a partial tile.
-template <typename word, int GSPerLane>
+// A full warp assigns all GS outputs for one coefficient to the same lane.
+// With split warps, every lane participates in the BS broadcast.
+template <typename word, int GSPerLane, bool FullWarp>
 __global__ void BSGSFusedKernel(
     const BSGSPointers<word> ptrs, int num_bs, int num_gs, int num_digits,
     const word *primes, const make_signed_t<word> *inv_primes, int num_q,
-    const word *pseudo_b, const word *zero_a, int log_lanes) {
-  const HoistWarpTile tile(log_lanes);
+    const word *pseudo_b, const word *zero_a, bool split_warp) {
+  const HoistWarpTile tile(!FullWarp && split_warp);
   const int i = tile.index;
   word sums_b[GSPerLane]{};
   word sums_a[GSPerLane]{};
@@ -221,8 +226,10 @@ __global__ void BSGSFusedKernel(
         }
       }
     }
-    result_b = tile.Broadcast(result_b);
-    result_a = tile.Broadcast(result_a);
+    if constexpr (!FullWarp) {
+      result_b = tile.Broadcast(result_b);
+      result_a = tile.Broadcast(result_a);
+    }
 #pragma unroll
     for (int g = 0; g < GSPerLane; ++g) {
       const int giant = tile.group * GSPerLane + g;
@@ -261,14 +268,15 @@ template <typename word>
 void LaunchGSFused(const GSPointers<word> &ptrs, int num_bs, int num_gs,
                    bool accumulate, const word *primes,
                    const make_signed_t<word> *inv_primes, int total_size) {
-  const int log_lanes = num_gs > 2 ? 4 : 5;
-  const int grid = (total_size / kHoistBlockSize) << (5 - log_lanes);
+  const bool split_warp = num_gs > 2;
+  const int blocks = total_size / kHoistBlockSize;
+  const int grid = split_warp ? 2 * blocks : blocks;
   if (num_gs <= 4) {
     GSFusedKernel<word, 2><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
-        ptrs, num_bs, num_gs, accumulate, primes, inv_primes, log_lanes);
+        ptrs, num_bs, num_gs, accumulate, primes, inv_primes, split_warp);
   } else {
     GSFusedKernel<word, 4><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
-        ptrs, num_bs, num_gs, accumulate, primes, inv_primes, log_lanes);
+        ptrs, num_bs, num_gs, accumulate, primes, inv_primes, split_warp);
   }
 }
 
@@ -277,16 +285,38 @@ void LaunchBSGSFused(const BSGSPointers<word> &ptrs, int num_bs, int num_gs,
                      int num_digits, const word *primes,
                      const make_signed_t<word> *inv_primes, int num_q,
                      const word *pseudo_b, const word *zero_a, int total_size) {
-  const int log_lanes = num_gs > 2 ? 4 : 5;
-  const int grid = (total_size / kHoistBlockSize) << (5 - log_lanes);
-  if (num_gs <= 4) {
-    BSGSFusedKernel<word, 2><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
-        ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q, pseudo_b,
-        zero_a, log_lanes);
+  const int blocks = total_size / kHoistBlockSize;
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const auto stream = gpu::stream();
+    // Use the smallest accumulator tile that fits the GS outputs.
+    if (num_gs <= 2) {
+      BSGSFusedKernel<word, 2, true><<<blocks, kHoistBlockSize, 0, stream>>>(
+          ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q, pseudo_b,
+          zero_a, /*split_warp=*/false);
+    } else if (num_gs <= 4) {
+      BSGSFusedKernel<word, 4, true><<<blocks, kHoistBlockSize, 0, stream>>>(
+          ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q, pseudo_b,
+          zero_a, /*split_warp=*/false);
+    } else {
+      BSGSFusedKernel<word, kFusedMaxGS, true>
+          <<<blocks, kHoistBlockSize, 0, stream>>>(
+            ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
+            pseudo_b, zero_a, /*split_warp=*/false);
+    }
   } else {
-    BSGSFusedKernel<word, 4><<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
-        ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q, pseudo_b,
-        zero_a, log_lanes);
+    const bool split_warp = num_gs > 2;
+    const int grid = split_warp ? 2 * blocks : blocks;
+    if (num_gs <= 4) {
+      BSGSFusedKernel<word, 2, false>
+          <<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
+              ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
+              pseudo_b, zero_a, split_warp);
+    } else {
+      BSGSFusedKernel<word, 4, false>
+          <<<grid, kHoistBlockSize, 0, gpu::stream()>>>(
+              ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
+              pseudo_b, zero_a, split_warp);
+    }
   }
 }
 
